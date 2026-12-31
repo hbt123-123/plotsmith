@@ -1,14 +1,20 @@
 //! `ps-gui`：基于 eframe/egui 的桌面界面。
 //!
-//! 顶部为十个处理标签页（文字 / 字库 / 誊写模板 / 格子 / 波浪图 / 单线字 / 边缘图 /
-//! 实心图 / SVG 矢量 / CAD 图纸），左侧为当前标签页参数与页面设置，中间为实时预览
-//! （支持多页翻页），右侧为机器连接 / 点动 / 命令日志。整体采用深色靛蓝主题。
+//! 界面按「排版 → 预览画布 → 机器 / 发送」三段主流程拆成独立页面，另有「设置」页：
+//!
+//! - 左侧导航栏切换页面（步骤 1/2/3 + 设置），顶栏只保留项目文件动作与当前页面面包屑；
+//! - 「排版」页：内容类型二级列表（文字与表格 / 图像矢量化 / 矢量与图纸）+ 参数卡片 + 缩略预览；
+//! - 「预览画布」页：整页矢量画布、翻页与显示开关、作业模拟回放、PNG 导出；
+//! - 「机器 / 发送」页：连接、点动、机器档案与安全限位、作业预检、下发与命令日志；
+//! - 「设置」页：字库目录、软件更新与关于。
 //!
 //! 本 crate 只做界面：排版、渲染、导出、串口连接等耗时操作全部交给 `ps-app` 的
 //! 后台 worker / 设备任务执行，UI 线程只负责提交任务、取回结果和刷新状态。
 #![forbid(unsafe_code)]
 
 mod canvas;
+mod nav;
+mod pages;
 mod tabs;
 
 use std::collections::BTreeMap;
@@ -18,6 +24,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use eframe::egui;
+use nav::Page;
 use ps_app::{
     list_serial_ports, AppService, ConnectRequest, ConnectTarget, Defaults, DeviceCommand,
     DeviceOutcome, DeviceResult, DeviceSession, JobOutcome, JobValidation, MachineEvent,
@@ -328,6 +335,8 @@ struct PlotSmithApp {
     device_cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
     /// G-code 生成完成后是否自动下发（「下发作业」时尚未生成动作序列）。
     pending_send: bool,
+    /// 下发进度 `(已发送行, 总行数)`；空闲为 `None`。
+    send_progress: Option<(usize, usize)>,
     /// 等待导出后自动下发的请求是否已确认过预检告警。
     pending_send_ack: bool,
     /// 连接方式与串口参数。
@@ -372,6 +381,8 @@ struct PlotSmithApp {
 
     tab: Tab,
     tabs: TabState,
+    /// 当前一级页面（左侧导航栏）。
+    page: Page,
     selected_font: usize,
     font_fallback: bool,
     /// 当前已加载的字库目录（对话框默认目录，P5）。
@@ -391,6 +402,8 @@ struct PlotSmithApp {
     // ---- P4：矢量画布与作业模拟 ----
     /// 矢量画布状态（缩放/平移/拾取/显示开关）。
     canvas: canvas::CanvasState,
+    /// 「排版」页缩略预览的画布状态（与主画布独立的视图变换）。
+    mini_canvas: canvas::CanvasState,
     /// 当前作业的模拟时间线（随预检刷新重建）。
     simulation: Option<Simulation>,
     /// 时间线签名（段数 + 总时长位模式），变化时重置回放。
@@ -535,6 +548,7 @@ impl PlotSmithApp {
             device_rx: None,
             device_cancel: None,
             pending_send: false,
+            send_progress: None,
             pending_send_ack: false,
             connect_mode: ConnectMode::Simulator,
             serial_ports: Vec::new(),
@@ -561,6 +575,7 @@ impl PlotSmithApp {
             png_export_id: None,
             tab: Tab::Note,
             tabs: TabState::default(),
+            page: Page::Compose,
             selected_font: 0,
             font_fallback: false,
             font_dir: None,
@@ -572,6 +587,7 @@ impl PlotSmithApp {
             gcode_path: "output.gcode".to_string(),
             png_path: "preview.png".to_string(),
             canvas: canvas::CanvasState::default(),
+            mini_canvas: canvas::CanvasState::default(),
             simulation: None,
             sim_sig: None,
             sim_cursor: 0.0,
@@ -1112,94 +1128,6 @@ impl PlotSmithApp {
         self.page_stats = Some((self.artwork_gen, stats));
     }
 
-    /// 中央面板的模拟回放与信息卡片。
-    fn sim_card(&mut self, ui: &mut egui::Ui) {
-        egui::Frame::group(ui.style())
-            .inner_margin(8.0)
-            .show(ui, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(egui::RichText::new("作业模拟").strong());
-                    let has_sim = self.simulation.is_some();
-                    let playing = self.sim_play;
-                    if ui
-                        .add_enabled(
-                            has_sim,
-                            egui::Button::new(if playing { "⏸ 暂停" } else { "▶ 播放" }),
-                        )
-                        .clicked()
-                    {
-                        self.toggle_sim_play();
-                    }
-                    if ui
-                        .add_enabled(has_sim, egui::Button::new("⏮ 重置"))
-                        .clicked()
-                    {
-                        self.sim_cursor = 0.0;
-                        self.sim_play = false;
-                    }
-                    ui.separator();
-                    ui.label(egui::RichText::new("速度").small().weak());
-                    for (speed, label) in
-                        [(1.0_f32, "1×"), (4.0, "4×"), (16.0, "16×"), (64.0, "最大")]
-                    {
-                        ui.selectable_value(&mut self.sim_speed, speed, label);
-                    }
-                    ui.separator();
-                    ui.checkbox(&mut self.sim_mode, "模拟叠层")
-                        .on_hover_text("在画布上叠加：已完成实线、当前笔尖、未绘制淡灰");
-                });
-                let sim_info = self.simulation.as_ref().map(|s| (s.total_secs, s.stats));
-                if let Some((total_secs, stats)) = sim_info {
-                    let total = total_secs.max(0.000_001);
-                    ui.horizontal(|ui| {
-                        let mut cursor = self.sim_cursor;
-                        let resp =
-                            ui.add(egui::Slider::new(&mut cursor, 0.0..=total).show_value(false));
-                        if resp.changed() {
-                            self.sim_cursor = cursor;
-                            self.sim_play = false;
-                        }
-                        ui.label(
-                            egui::RichText::new(format!(
-                                "{} / {}",
-                                format_clock(self.sim_cursor),
-                                format_clock(total_secs)
-                            ))
-                            .monospace()
-                            .small(),
-                        );
-                    });
-                    ui.label(
-                        egui::RichText::new(format!(
-                            "{} 笔画 · 绘制 {:.1} mm · 空移 {:.1} mm · 预计 {}",
-                            stats.strokes,
-                            stats.draw_mm,
-                            stats.travel_mm,
-                            format_duration(stats.estimated_secs)
-                        ))
-                        .small(),
-                    );
-                    self.ensure_page_stats();
-                    if let Some((_, stats)) = &self.page_stats {
-                        let parts: Vec<String> = stats
-                            .iter()
-                            .enumerate()
-                            .map(|(idx, (strokes, mm))| {
-                                format!("第 {} 页：{} 笔画 / {:.1} mm", idx + 1, strokes, mm)
-                            })
-                            .collect();
-                        ui.label(egui::RichText::new(parts.join("　·　")).small().weak());
-                    }
-                } else {
-                    ui.label(
-                        egui::RichText::new("暂无作业：生成预览后显示回放时间线与按页统计")
-                            .small()
-                            .weak(),
-                    );
-                }
-            });
-    }
-
     /// 提交后台导出 G-code（并写入输出路径）。
     fn start_export_gcode(&mut self) {
         if self.gcode_export_id.is_some() {
@@ -1248,6 +1176,8 @@ impl PlotSmithApp {
         }
         let dropped = ctx.input(|i| i.raw.dropped_files.clone());
         let Some(file) = dropped.first() else { return };
+        // 拖入文件后回到「排版」页，便于查看已加载文件与参数
+        self.page = Page::Compose;
         if let Some(bytes) = &file.bytes {
             self.tabs.file_data = Some(bytes.to_vec());
             self.tabs.file_name = Some(file.name.clone());
@@ -1325,6 +1255,7 @@ impl PlotSmithApp {
     /// 把项目内容应用到界面状态并刷新预览；不改变项目路径与保存基准。
     fn apply_project(&mut self, project: Project) {
         self.tab = project.tab;
+        self.page = Page::Compose;
         self.tabs = project.tabs;
         self.font_fallback = project.font_fallback;
         self.firmware = project.firmware;
@@ -1408,6 +1339,7 @@ impl PlotSmithApp {
     fn perform_new(&mut self) {
         self.tab = Tab::Note;
         self.tabs = TabState::default();
+        self.page = Page::Compose;
         self.font_fallback = false;
         self.select_default_font();
         self.project_path = None;
@@ -1786,48 +1718,6 @@ impl PlotSmithApp {
         }
     }
 
-    /// 项目相关的状态：工具栏按钮（新建/打开/保存/另存为/最近打开）。
-    fn project_toolbar_ui(&mut self, ui: &mut egui::Ui) {
-        if ui.button("新建").clicked() {
-            self.request_new();
-        }
-        if ui.button("打开…").clicked() {
-            self.request_open_dialog();
-        }
-        if ui.button("保存").clicked() {
-            self.request_save(false, None);
-        }
-        if ui.button("另存为…").clicked() {
-            self.request_save(true, None);
-        }
-        let recent = self.recent.clone();
-        let mut chosen: Option<PathBuf> = None;
-        egui::ComboBox::from_id_salt("recent_projects")
-            .selected_text("最近打开")
-            .width(88.0)
-            .show_ui(ui, |ui| {
-                if recent.is_empty() {
-                    ui.label(egui::RichText::new("（暂无最近项目）").weak());
-                }
-                for path in &recent {
-                    let label = path
-                        .file_name()
-                        .and_then(|s| s.to_str())
-                        .map(str::to_string)
-                        .unwrap_or_else(|| path.display().to_string());
-                    let item = ui
-                        .selectable_label(false, &label)
-                        .on_hover_text(path.display().to_string());
-                    if item.clicked() {
-                        chosen = Some(path.clone());
-                    }
-                }
-            });
-        if let Some(path) = chosen {
-            self.request_open_recent(path);
-        }
-    }
-
     /// 恢复自动保存的弹窗（启动时发现 autosave.psm）。
     fn recovery_modal(&mut self, ctx: &egui::Context) {
         if self.recovery.is_none() {
@@ -2004,6 +1894,7 @@ impl PlotSmithApp {
         }
         self.pending_send = false;
         self.pending_send_ack = false;
+        self.send_progress = None;
         let Some(session) = self.app.take_session() else {
             self.connected = false;
             self.device_banner = None;
@@ -2125,6 +2016,7 @@ impl PlotSmithApp {
                 self.device_rx = None;
                 self.device_cancel = None;
                 self.device_activity = None;
+                self.send_progress = None;
                 // 连接成功时把会话（含自动识别出的固件与重建档案）同步回工作区；
                 // 普通命令结束只归还会话，不覆盖用户期间编辑的机器档案。
                 let connected_profile = match &outcome {
@@ -2334,6 +2226,7 @@ impl PlotSmithApp {
                     MachineEvent::Info(s) => self.push_log(format!("[信息] {s}")),
                     MachineEvent::Progress { sent, total } => {
                         self.status = format!("下发中：{sent}/{total}");
+                        self.send_progress = Some((sent, total));
                         // 设备进度映射到模拟时间线（可选联动）：按已发/总数比例推进光标
                         if sent <= total {
                             if let Some(sim) = &self.simulation {
@@ -2348,6 +2241,7 @@ impl PlotSmithApp {
                         }
                     }
                     MachineEvent::JobFinished(outcome) => {
+                        self.send_progress = None;
                         self.status = format!("作业结束：{}", outcome_label(outcome));
                         self.push_log(format!("[完成] {}", outcome_label(outcome)));
                     }
@@ -2355,7 +2249,10 @@ impl PlotSmithApp {
                         self.connected = true;
                         self.status = format!("已连接：{}", firmware.as_str());
                     }
-                    MachineEvent::Disconnected => self.connected = false,
+                    MachineEvent::Disconnected => {
+                        self.connected = false;
+                        self.send_progress = None;
+                    }
                     MachineEvent::Status { state, .. } => {
                         self.status = format!("设备状态：{state}")
                     }
@@ -2425,639 +2322,24 @@ impl eframe::App for PlotSmithApp {
             }
         }
 
-        // 顶部：标题 + 全局动作
-        egui::TopBottomPanel::top("toolbar").show(ctx, |ui| {
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                ui.label(
-                    egui::RichText::new("✍ PlotSmith")
-                        .size(20.0)
-                        .strong()
-                        .color(ACCENT),
-                );
-                ui.label(egui::RichText::new("笔式绘图工作台").small().weak());
-                ui.separator();
-                // 项目文件：名称（未保存带 *）+ 新建/打开/保存/另存为/最近打开
-                let project_label = format!(
-                    "{}{}",
-                    self.project_path
-                        .as_ref()
-                        .and_then(|p| p.file_name())
-                        .and_then(|s| s.to_str())
-                        .unwrap_or("未命名"),
-                    if self.dirty { " *" } else { "" }
-                );
-                ui.label(
-                    egui::RichText::new(project_label)
-                        .strong()
-                        .color(if self.dirty { WARN } else { TEXT }),
-                )
-                .on_hover_text("项目名称（* 表示有未保存的修改）；Ctrl+S 保存");
-                self.project_toolbar_ui(ui);
-                ui.separator();
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button("导出 PNG").clicked() {
-                        self.export_png();
-                    }
-                    if ui.button("导出 G-code").clicked() {
-                        self.start_export_gcode();
-                    }
-                    if ui.button("刷新预览").clicked() {
-                        self.refresh_preview();
-                    }
-                    if ui.button("检查更新").clicked() {
-                        self.check_update();
-                    }
-                    ui.add(egui::TextEdit::singleline(&mut self.png_path).desired_width(110.0));
-                    ui.add(egui::TextEdit::singleline(&mut self.gcode_path).desired_width(130.0));
-                    ui.label(egui::RichText::new("输出").small().weak());
-                });
-            });
-            ui.add_space(4.0);
-            // 标签页栏
-            egui::ScrollArea::horizontal()
-                .id_salt("tabbar")
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        for t in Tab::ALL {
-                            let selected = self.tab == t;
-                            let label = egui::RichText::new(t.label()).size(14.0);
-                            let label = if selected {
-                                label.strong().color(egui::Color32::WHITE)
-                            } else {
-                                label.color(MUTED)
-                            };
-                            if ui.selectable_label(selected, label).clicked() {
-                                self.tab = t;
-                                self.last_file_sig = None;
-                                self.refresh_preview();
-                            }
-                        }
-                    });
-                });
-            ui.add_space(2.0);
-        });
+        // 顶部：品牌 + 项目文件动作；功能页面由左侧导航栏切换
+        egui::TopBottomPanel::top("toolbar").show(ctx, |ui| self.top_bar(ui));
 
         // 底部状态栏
-        egui::TopBottomPanel::bottom("status").show(ctx, |ui| {
-            ui.add_space(3.0);
-            ui.horizontal(|ui| {
-                let dot = if self.connected { OK } else { MUTED };
-                ui.label(egui::RichText::new("●").color(dot));
-                ui.label(egui::RichText::new(&self.status).small());
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if self.app.state == SessionState::Sending || self.preview_pending {
-                        ui.spinner();
-                    }
-                    ui.label(
-                        egui::RichText::new(format!("{:?}", self.app.state))
-                            .small()
-                            .weak(),
-                    );
-                    ui.label(
-                        egui::RichText::new(format!("{} 页", self.page_count))
-                            .small()
-                            .weak(),
-                    );
-                    if let Some(info) = self.stroke_info() {
-                        ui.label(egui::RichText::new(info).small().color(ACCENT));
-                    }
-                });
-            });
-            ui.add_space(3.0);
-        });
+        egui::TopBottomPanel::bottom("status").show(ctx, |ui| self.status_bar(ui));
 
-        // 右侧：机器控制 + 日志
-        egui::SidePanel::right("machine")
-            .default_width(280.0)
-            .resizable(true)
-            .show(ctx, |ui| {
-                egui::ScrollArea::vertical().show(ui, |ui| {
-                    ui.add_space(4.0);
-                    ui.label(egui::RichText::new("机器控制").strong().size(15.0));
-                    ui.add_space(4.0);
-                    ui.horizontal(|ui| {
-                        ui.label("连接方式");
-                        ui.selectable_value(
-                            &mut self.connect_mode,
-                            ConnectMode::Simulator,
-                            "仿真器",
-                        );
-                        ui.selectable_value(
-                            &mut self.connect_mode,
-                            ConnectMode::Serial,
-                            "串口设备",
-                        );
-                    });
-                    match self.connect_mode {
-                        ConnectMode::Simulator => {
-                            ui.horizontal(|ui| {
-                                ui.label("固件");
-                                for (fw, label) in firmware_choices() {
-                                    ui.selectable_value(&mut self.firmware, fw, label);
-                                }
-                            });
-                        }
-                        ConnectMode::Serial => {
-                            if self.connected {
-                                ui.horizontal(|ui| {
-                                    ui.label("串口");
-                                    ui.label(
-                                        egui::RichText::new(self.serial_port.as_str()).monospace(),
-                                    );
-                                    ui.label(
-                                        egui::RichText::new(format!("@ {}", self.serial_baud))
-                                            .weak(),
-                                    );
-                                });
-                            } else {
-                                ui.horizontal(|ui| {
-                                    ui.label("串口");
-                                    egui::ComboBox::from_id_salt("serial_port_combo")
-                                        .selected_text(if self.serial_port.is_empty() {
-                                            "（无可用串口）".to_string()
-                                        } else {
-                                            self.serial_port.clone()
-                                        })
-                                        .width(120.0)
-                                        .show_ui(ui, |ui| {
-                                            for port in &self.serial_ports {
-                                                ui.selectable_value(
-                                                    &mut self.serial_port,
-                                                    port.clone(),
-                                                    port,
-                                                );
-                                            }
-                                        });
-                                    if ui.small_button("刷新").clicked() {
-                                        self.refresh_serial_ports();
-                                    }
-                                });
-                                ui.horizontal(|ui| {
-                                    ui.label("波特率");
-                                    egui::ComboBox::from_id_salt("serial_baud_combo")
-                                        .selected_text(self.serial_baud.to_string())
-                                        .width(96.0)
-                                        .show_ui(ui, |ui| {
-                                            let mut bauds = COMMON_BAUDS.to_vec();
-                                            if !bauds.contains(&self.serial_baud) {
-                                                bauds.push(self.serial_baud);
-                                            }
-                                            for baud in bauds {
-                                                ui.selectable_value(
-                                                    &mut self.serial_baud,
-                                                    baud,
-                                                    baud.to_string(),
-                                                );
-                                            }
-                                        });
-                                });
-                                ui.horizontal(|ui| {
-                                    ui.label("固件");
-                                    egui::ComboBox::from_id_salt("serial_fw_combo")
-                                        .selected_text(match self.serial_firmware {
-                                            None => "自动识别",
-                                            Some(fw) => firmware_label(fw),
-                                        })
-                                        .width(110.0)
-                                        .show_ui(ui, |ui| {
-                                            ui.selectable_value(
-                                                &mut self.serial_firmware,
-                                                None,
-                                                "自动识别",
-                                            );
-                                            for (fw, label) in firmware_choices() {
-                                                ui.selectable_value(
-                                                    &mut self.serial_firmware,
-                                                    Some(fw),
-                                                    label,
-                                                );
-                                            }
-                                        });
-                                });
-                                if let Some(err) = &self.serial_port_error {
-                                    ui.label(
-                                        egui::RichText::new(format!("串口枚举：{err}"))
-                                            .small()
-                                            .color(DANGER),
-                                    );
-                                }
-                            }
-                        }
-                    }
-                    ui.horizontal(|ui| {
-                        let busy = self.device_busy();
-                        if !self.connected {
-                            let connecting = busy && self.device_activity == Some("连接中");
-                            if ui
-                                .add_enabled(
-                                    !busy,
-                                    egui::Button::new(if connecting {
-                                        "连接中…"
-                                    } else {
-                                        "连接"
-                                    }),
-                                )
-                                .clicked()
-                            {
-                                self.request_connect();
-                            }
-                            if busy {
-                                ui.spinner();
-                                if let Some(activity) = self.device_activity {
-                                    ui.label(egui::RichText::new(activity).small().weak());
-                                }
-                            }
-                        } else if ui.add_enabled(!busy, egui::Button::new("断开")).clicked() {
-                            self.disconnect();
-                        }
-                        let sending = self.app.state == SessionState::Sending;
-                        if busy && sending {
-                            if ui
-                                .button(egui::RichText::new("取消作业").color(DANGER))
-                                .clicked()
-                            {
-                                if let Some(flag) = &self.device_cancel {
-                                    flag.store(true, Ordering::SeqCst);
-                                }
-                            }
-                        } else {
-                            let blocking_msg = self.validation.as_ref().and_then(|v| {
-                                v.is_blocking()
-                                    .then(|| format!("预检未通过：{}", v.blocking_summary()))
-                            });
-                            let blocking = blocking_msg.is_some();
-                            let send = ui.add_enabled(
-                                self.connected && !busy && !blocking,
-                                egui::Button::new("下发作业"),
-                            );
-                            let send = match &blocking_msg {
-                                Some(msg) => send.on_disabled_hover_text(msg),
-                                None => send.on_disabled_hover_text("连接设备并生成预览后下发作业"),
-                            };
-                            if send.clicked() {
-                                self.request_send_job();
-                            }
-                        }
-                    });
-                    if self.connected {
-                        if let Some(banner) = &self.device_banner {
-                            ui.label(
-                                egui::RichText::new(format!("● 已连接 {banner}"))
-                                    .small()
-                                    .color(OK),
-                            );
-                        }
-                    }
-                    ui.separator();
-                    ui.horizontal(|ui| {
-                        ui.label("点动步长 mm");
-                        ui.add(
-                            egui::DragValue::new(&mut self.jog_step)
-                                .speed(0.1)
-                                .range(0.1..=50.0),
-                        );
-                    });
-                    ui.horizontal(|ui| {
-                        // 后台任务持有会话期间禁用一切手动设备操作
-                        let idle_connected = self.connected && !self.device_busy();
-                        let feed = self.app.workspace.settings.jog_speed;
-                        let d = self.jog_step;
-                        if ui
-                            .add_enabled(idle_connected, egui::Button::new("X−"))
-                            .clicked()
-                        {
-                            self.spawn_device_command(DeviceCommand::Jog {
-                                dx: -d,
-                                dy: 0.0,
-                                feed,
-                            });
-                        }
-                        if ui
-                            .add_enabled(idle_connected, egui::Button::new("X+"))
-                            .clicked()
-                        {
-                            self.spawn_device_command(DeviceCommand::Jog {
-                                dx: d,
-                                dy: 0.0,
-                                feed,
-                            });
-                        }
-                        if ui
-                            .add_enabled(idle_connected, egui::Button::new("Y−"))
-                            .clicked()
-                        {
-                            self.spawn_device_command(DeviceCommand::Jog {
-                                dx: 0.0,
-                                dy: -d,
-                                feed,
-                            });
-                        }
-                        if ui
-                            .add_enabled(idle_connected, egui::Button::new("Y+"))
-                            .clicked()
-                        {
-                            self.spawn_device_command(DeviceCommand::Jog {
-                                dx: 0.0,
-                                dy: d,
-                                feed,
-                            });
-                        }
-                        if ui
-                            .add_enabled(idle_connected, egui::Button::new("回零"))
-                            .clicked()
-                        {
-                            self.spawn_device_command(DeviceCommand::Home);
-                        }
-                    });
-                    if ui
-                        .add_enabled(
-                            self.connected && !self.device_busy(),
-                            egui::Button::new("写入机器设置"),
-                        )
-                        .clicked()
-                    {
-                        self.spawn_device_command(DeviceCommand::ApplySettings);
-                    }
-                    ui.separator();
-                    egui::CollapsingHeader::new("机器档案与安全限位")
-                        .default_open(true)
-                        .show(ui, |ui| {
-                            self.machine_profile_ui(ui);
-                        });
-                    ui.separator();
-                    ui.horizontal(|ui| {
-                        ui.label(egui::RichText::new("命令日志").strong().size(15.0));
-                        if ui.small_button("清空").clicked() {
-                            self.log.clear();
-                        }
-                    });
-                    egui::Frame::canvas(ui.style()).fill(CANVAS).show(ui, |ui| {
-                        egui::ScrollArea::vertical()
-                            .max_height(260.0)
-                            .id_salt("log")
-                            .stick_to_bottom(true)
-                            .show(ui, |ui| {
-                                for line in &self.log {
-                                    let color = if line.starts_with(">>>") {
-                                        ACCENT
-                                    } else if line.starts_with("<<<") {
-                                        OK
-                                    } else if line.starts_with("[错误]") {
-                                        DANGER
-                                    } else {
-                                        MUTED
-                                    };
-                                    ui.label(
-                                        egui::RichText::new(line)
-                                            .monospace()
-                                            .size(11.0)
-                                            .color(color),
-                                    );
-                                }
-                            });
-                    });
-                });
-            });
+        // 左侧一级导航：排版 / 预览画布 / 机器 发送 / 设置
+        egui::SidePanel::left("nav")
+            .resizable(false)
+            .exact_width(188.0)
+            .show(ctx, |ui| self.nav_rail(ui));
 
-        // 左侧：字库 + 当前标签页参数 + 页面设置
-        egui::SidePanel::left("params")
-            .default_width(300.0)
-            .resizable(true)
-            .show(ctx, |ui| {
-                egui::ScrollArea::vertical().show(ui, |ui| {
-                    ui.add_space(4.0);
-                    ui.label(
-                        egui::RichText::new(format!("{} · 参数", self.tab.label()))
-                            .strong()
-                            .size(15.0),
-                    );
-                    ui.add_space(4.0);
-                    self.select_font_from_combo(ui);
-                    ui.horizontal(|ui| {
-                        let font_loading = self.font_scan_rx.is_some();
-                        if ui
-                            .add_enabled(!font_loading, egui::Button::new("字库目录…").small())
-                            .on_hover_text(
-                                "选择包含 .gfont 文件的 gcodeFonts 目录（会记住路径，下次启动自动加载）",
-                            )
-                            .clicked()
-                        {
-                            self.pick_font_dir();
-                        }
-                        if font_loading {
-                            ui.spinner();
-                            ui.label(egui::RichText::new("正在加载字库…").small().weak());
-                        } else if let Some(dir) = &self.font_dir {
-                            ui.label(
-                                egui::RichText::new(
-                                    dir.file_name()
-                                        .and_then(|s| s.to_str())
-                                        .unwrap_or("字库"),
-                                )
-                                .small()
-                                .weak(),
-                            )
-                            .on_hover_text(dir.display().to_string());
-                        }
-                    });
-                    if self.font_scan_rx.is_none() && self.app.fonts.fonts.is_empty() {
-                        ui.colored_label(
-                            WARN,
-                            "未加载字库：文字/字库/格子/表格排版需要 .gfont 字库文件",
-                        );
-                        if ui.button("选择 gcodeFonts 目录…").clicked() {
-                            self.pick_font_dir();
-                        }
-                    }
-                    ui.checkbox(&mut self.font_fallback, "字库回退（逐字找可用字库）");
-                    ui.separator();
-                    let file_loaded = tabs::params_ui(self.tab, &mut self.tabs, ui);
-                    if file_loaded {
-                        // 同名同内容长度也可能被替换：强制重算指纹并刷新预览
-                        self.refresh_asset_fp();
-                        self.refresh_preview();
-                    }
-                    ui.separator();
-                    egui::CollapsingHeader::new("页面设置")
-                        .default_open(false)
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.label("页面 mm");
-                                ui.add(
-                                    egui::DragValue::new(&mut self.tabs.page_w)
-                                        .speed(1.0)
-                                        .range(20.0..=1000.0),
-                                );
-                                ui.label("×");
-                                ui.add(
-                                    egui::DragValue::new(&mut self.tabs.page_h)
-                                        .speed(1.0)
-                                        .range(20.0..=1000.0),
-                                );
-                            });
-                            ui.horizontal(|ui| {
-                                if ui.small_button("A4").clicked() {
-                                    self.tabs.page_w = 209.0;
-                                    self.tabs.page_h = 296.0;
-                                }
-                                if ui.small_button("A5").clicked() {
-                                    self.tabs.page_w = 148.0;
-                                    self.tabs.page_h = 210.0;
-                                }
-                                if ui.small_button("16开").clicked() {
-                                    self.tabs.page_w = 184.0;
-                                    self.tabs.page_h = 260.0;
-                                }
-                                if ui.small_button("32开").clicked() {
-                                    self.tabs.page_w = 130.0;
-                                    self.tabs.page_h = 184.0;
-                                }
-                            });
-                            ui.add(
-                                egui::Slider::new(&mut self.tabs.margin_left, 0.0..=60.0)
-                                    .text("左边距"),
-                            );
-                            ui.add(
-                                egui::Slider::new(&mut self.tabs.margin_right, 0.0..=60.0)
-                                    .text("右边距"),
-                            );
-                            ui.add(
-                                egui::Slider::new(&mut self.tabs.margin_top, 0.0..=60.0)
-                                    .text("上边距"),
-                            );
-                            ui.add(
-                                egui::Slider::new(&mut self.tabs.margin_bottom, 0.0..=60.0)
-                                    .text("下边距"),
-                            );
-                        });
-                    ui.add_space(6.0);
-                    if ui
-                        .add_sized(
-                            [ui.available_width(), 34.0],
-                            egui::Button::new(egui::RichText::new("应用并预览").strong()),
-                        )
-                        .clicked()
-                    {
-                        self.refresh_preview();
-                    }
-                });
-            });
-
-        // 中央：矢量画布 + 模拟回放 + 预检卡片
-        egui::CentralPanel::default().show(ctx, |ui| {
-            ui.add_space(4.0);
-            ui.horizontal_wrapped(|ui| {
-                ui.label(egui::RichText::new("画布").strong().size(15.0));
-                if self.preview_pending {
-                    ui.spinner();
-                    ui.label(egui::RichText::new("处理中…").small().weak());
-                }
-                if self.page_count > 1 {
-                    if ui
-                        .add_enabled(self.preview_page > 0, egui::Button::new("◀ 上一页"))
-                        .clicked()
-                    {
-                        self.preview_page -= 1;
-                        self.canvas.selected_stroke = None;
-                        self.canvas.hover_stroke = None;
-                    }
-                    ui.label(format!(
-                        "第 {} / {} 页",
-                        self.preview_page + 1,
-                        self.page_count
-                    ));
-                    if ui
-                        .add_enabled(
-                            self.preview_page + 1 < self.page_count,
-                            egui::Button::new("下一页 ▶"),
-                        )
-                        .clicked()
-                    {
-                        self.preview_page += 1;
-                        self.canvas.selected_stroke = None;
-                        self.canvas.hover_stroke = None;
-                    }
-                }
-                ui.separator();
-                if ui.button("适应页面").clicked() {
-                    self.canvas.request_fit();
-                }
-                if ui
-                    .button("1:1")
-                    .on_hover_text("按 96 dpi 实际尺寸显示（1 mm ≈ 3.78 px）")
-                    .clicked()
-                {
-                    self.canvas.request_one_to_one();
-                }
-                ui.checkbox(&mut self.canvas.show_grid, "网格");
-                ui.checkbox(&mut self.canvas.show_travel, "空移")
-                    .on_hover_text("以淡虚线显示抬笔空移路径");
-                ui.checkbox(&mut self.canvas.show_arrows, "方向")
-                    .on_hover_text("每笔起点画小箭头表示行走方向");
-                ui.checkbox(&mut self.canvas.show_limits, "工作区")
-                    .on_hover_text("显示机器工作区域；越界笔画标红");
-                if let Some(art) = &self.artwork {
-                    ui.label(
-                        egui::RichText::new(format!("{} 笔画", art.stroke_count()))
-                            .small()
-                            .weak(),
-                    );
-                }
-            });
-            ui.add_space(4.0);
-            let canvas_h = (ui.available_height() - 178.0).max(180.0);
-            let mut toggle_play = false;
-            egui::Frame::canvas(ui.style())
-                .fill(CANVAS)
-                .corner_radius(8u8)
-                .inner_margin(4.0)
-                .show(ui, |ui| {
-                    ui.allocate_ui_with_layout(
-                        egui::vec2(ui.available_width(), (canvas_h - 8.0).max(140.0)),
-                        egui::Layout::top_down(egui::Align::Min),
-                        |ui| {
-                            if let Some(art) = self.artwork.clone() {
-                                let page_index =
-                                    self.preview_page.min(art.pages.len().saturating_sub(1));
-                                let margins = [
-                                    self.tabs.margin_left,
-                                    self.tabs.margin_right,
-                                    self.tabs.margin_top,
-                                    self.tabs.margin_bottom,
-                                ];
-                                let params = canvas::CanvasParams {
-                                    artwork: &art,
-                                    artwork_gen: self.artwork_gen,
-                                    page_index,
-                                    margins,
-                                    profile: &self.app.workspace.profile,
-                                    simulation: self.simulation.as_ref(),
-                                    sim_cursor: self.sim_cursor,
-                                    sim_mode: self.sim_mode,
-                                };
-                                let out = self.canvas.show(ui, &params);
-                                toggle_play = out.toggle_play;
-                            } else {
-                                ui.centered_and_justified(|ui| {
-                                    ui.label(
-                                        egui::RichText::new(
-                                            "暂无预览：调整左侧参数后点击「应用并预览」",
-                                        )
-                                        .weak(),
-                                    );
-                                });
-                            }
-                        },
-                    );
-                });
-            if toggle_play {
-                self.toggle_sim_play();
-            }
-            ui.add_space(6.0);
-            self.sim_card(ui);
-            ui.add_space(6.0);
-            self.preflight_card(ui);
+        // 主内容：一次只呈现一个页面，降低单屏信息密度
+        egui::CentralPanel::default().show(ctx, |ui| match self.page {
+            Page::Compose => self.compose_page(ui),
+            Page::Canvas => self.canvas_page(ui),
+            Page::Machine => self.machine_page(ui),
+            Page::Settings => self.settings_page(ui),
         });
 
         // 预检告警确认框：存在非阻塞告警时，需要用户显式确认才会下发
@@ -3264,169 +2546,5 @@ impl Drop for PlotSmithApp {
         if self.recovery.is_none() && !self.recovery_pending {
             self.project_service.clear_autosave();
         }
-    }
-}
-
-impl PlotSmithApp {
-    /// 机器档案：笔控模式、激光功率与安全限位（工作区域/速度/功率上限）。
-    fn machine_profile_ui(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
-            ui.label("笔控");
-            let profile = &mut self.app.workspace.profile;
-            egui::ComboBox::from_id_salt("pen_mode_combo")
-                .selected_text(pen_mode_label(profile.pen_mode))
-                .width(120.0)
-                .show_ui(ui, |ui| {
-                    for mode in [
-                        PenMode::Servo,
-                        PenMode::ServoBachin,
-                        PenMode::Stepper,
-                        PenMode::Extruder,
-                        PenMode::Laser,
-                        PenMode::Fan,
-                    ] {
-                        ui.selectable_value(&mut profile.pen_mode, mode, pen_mode_label(mode));
-                    }
-                });
-            ui.label("激光功率 S");
-            ui.add(
-                egui::DragValue::new(&mut profile.laser_power)
-                    .speed(10.0)
-                    .range(0..=100_000),
-            );
-        });
-        ui.add_space(4.0);
-        ui.label(
-            egui::RichText::new("安全限位（0 = 未配置/不限制；工作宽高用于越界拦截）")
-                .small()
-                .weak(),
-        );
-        let limits = &mut self.app.workspace.profile.limits;
-        egui::Grid::new("machine_limits_grid")
-            .num_columns(2)
-            .spacing([8.0, 4.0])
-            .show(ui, |ui| {
-                ui.label("工作宽 mm");
-                ui.add(
-                    egui::DragValue::new(&mut limits.width)
-                        .speed(1.0)
-                        .range(0.0..=5000.0),
-                );
-                ui.end_row();
-                ui.label("工作高 mm");
-                ui.add(
-                    egui::DragValue::new(&mut limits.height)
-                        .speed(1.0)
-                        .range(0.0..=5000.0),
-                );
-                ui.end_row();
-                ui.label("最大走线速度");
-                ui.add(
-                    egui::DragValue::new(&mut limits.max_feed_rate)
-                        .speed(10.0)
-                        .range(0..=100_000),
-                );
-                ui.end_row();
-                ui.label("最大点动速度");
-                ui.add(
-                    egui::DragValue::new(&mut limits.max_jog_speed)
-                        .speed(10.0)
-                        .range(0..=100_000),
-                );
-                ui.end_row();
-                ui.label("激光最大功率");
-                ui.add(
-                    egui::DragValue::new(&mut limits.max_laser_power)
-                        .speed(10.0)
-                        .range(0..=100_000),
-                );
-                ui.end_row();
-            });
-        if !limits.has_area() {
-            ui.label(
-                egui::RichText::new("未配置工作区域：越界检查仅告警，不会拦截下发")
-                    .small()
-                    .color(WARN),
-            );
-        }
-    }
-
-    /// 中央预览下方的「作业预检」卡片：统计 + 错误/告警列表。
-    fn preflight_card(&self, ui: &mut egui::Ui) {
-        egui::Frame::group(ui.style())
-            .inner_margin(8.0)
-            .show(ui, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(egui::RichText::new("作业预检").strong());
-                    match &self.validation {
-                        None => {
-                            ui.label(
-                                egui::RichText::new("暂无作业：调整参数并预览后自动预检")
-                                    .small()
-                                    .weak(),
-                            );
-                        }
-                        Some(v) => {
-                            let stats = v.stats;
-                            ui.label(
-                                egui::RichText::new(format!(
-                                    "{} 笔画 · 绘制 {:.1} mm · 空移 {:.1} mm · 预计 {}",
-                                    stats.strokes,
-                                    stats.draw_mm,
-                                    stats.travel_mm,
-                                    format_duration(stats.estimated_secs)
-                                ))
-                                .small(),
-                            );
-                            if v.is_blocking() {
-                                ui.label(egui::RichText::new("存在阻塞错误").small().color(DANGER));
-                            } else if v.warnings().next().is_some() {
-                                ui.label(egui::RichText::new("有告警").small().color(WARN));
-                            } else {
-                                ui.label(egui::RichText::new("通过").small().color(OK));
-                            }
-                        }
-                    }
-                });
-                if let Some(v) = &self.validation {
-                    for issue in v.blocking() {
-                        ui.label(
-                            egui::RichText::new(format!("✖ {}", issue.message))
-                                .small()
-                                .color(DANGER),
-                        );
-                    }
-                    for issue in v.warnings() {
-                        ui.label(
-                            egui::RichText::new(format!("⚠ {}", issue.message))
-                                .small()
-                                .color(WARN),
-                        );
-                    }
-                }
-            });
-    }
-
-    fn select_font_from_combo(&mut self, ui: &mut egui::Ui) {
-        let selected = self
-            .app
-            .fonts
-            .fonts
-            .get(self.selected_font)
-            .map(|f| format!("{}（{} 字）", f.title, f.glyph_count()))
-            .unwrap_or_else(|| "（未加载字库）".to_string());
-        egui::ComboBox::from_id_salt("font_select")
-            .selected_text(selected)
-            .width(260.0)
-            .show_ui(ui, |ui| {
-                let fonts = &self.app.fonts.fonts;
-                for (i, font) in fonts.iter().enumerate() {
-                    ui.selectable_value(
-                        &mut self.selected_font,
-                        i,
-                        format!("{}（{} 字）", font.title, font.glyph_count()),
-                    );
-                }
-            });
     }
 }

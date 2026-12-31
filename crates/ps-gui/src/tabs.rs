@@ -34,8 +34,6 @@ fn text_input(ui: &mut egui::Ui, text: &mut String) {
 
 /// 绘制当前标签页的参数控件；返回本次是否通过「加载」按钮替换了文件数据。
 pub fn params_ui(tab: Tab, s: &mut TabState, ui: &mut egui::Ui) -> bool {
-    ui.label(egui::RichText::new(tab.hint()).small().weak());
-    ui.add_space(4.0);
     let mut file_loaded = false;
     match tab {
         Tab::Note | Tab::Font => {

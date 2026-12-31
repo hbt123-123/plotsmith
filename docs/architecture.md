@@ -62,7 +62,7 @@
 | `ps-cloud` | 可选云端能力占位；默认关闭，feature = `cloud` | `ps-core` |
 | `ps-app` | 用例编排：打开 → 处理 → 预览 → 导出 → 下发；任务与取消；会话状态；项目文件 | 业务库 |
 | `ps-cli` | `plotsmith` 二进制：`gcode` / `render` / `send` / `sim` / `fonts` / `selfcheck` / `update` / `version` | `ps-app` `ps-update` |
-| `ps-gui` | `eframe/egui` 桌面应用：处理标签页、机器面板、命令日志、矢量画布、设置对话框 | `ps-app` `ps-update` |
+| `ps-gui` | `eframe/egui` 桌面应用：页面导航（排版 / 预览画布 / 机器·发送 / 设置）、机器面板、命令日志、矢量画布、更新对话框 | `ps-app` `ps-update` |
 
 > `ps-layout` 依赖各解码 crate 是为了让「标签页」的输入预处理与排版收口在同一处；如需解耦，可再拆分独立的解码层。
 
@@ -206,9 +206,10 @@ pub trait FirmwareDriver: Send {
 ### GUI（`ps-gui`，二进制 `plotsmith-gui`）
 
 - 选型：`eframe/egui 0.31`。纯 Rust、跨平台、即时模式便于快速搭建「参数面板 + 画布 + 机器面板」。
-- 布局：顶部工具栏与十个处理标签页 + 左侧参数面板 + 中央画布/预检/模拟 + 右侧机器控制与日志 + 底部状态栏。
+- 布局：左侧一级导航（排版 / 预览画布 / 机器·发送 / 设置）+ 顶栏（项目文件动作 + 面包屑）+ 页面内容 + 底部状态栏；
+  排版页内以二级列表切换十个内容类型，每个页面只承载自己那部分信息。
 - 耗时操作（字库扫描、排版、渲染、项目读写、串口枚举）全部在后台任务执行，UI 线程只提交任务与取回结果。
-- 顶栏「检查更新」通过 `ps-update` 检查 Release 更新清单，支持下载、替换与重启。
+- 设置页的「检查更新」通过 `ps-update` 检查 Release 更新清单，支持下载、替换与重启。
 
 ### CLI（`ps-cli`，二进制 `plotsmith`）
 
