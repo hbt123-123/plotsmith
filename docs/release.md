@@ -30,6 +30,10 @@ CI 定义见 [`.github/workflows/release.yml`](../.github/workflows/release.yml)
 
 不包含 `gcodeFonts` 字库目录与用户设置；字库需自行获取并在首次启动时指定。
 
+`plotsmith-gui.exe` 在 release 构建下为 Windows GUI 子系统程序（`windows_subsystem = "windows"`），
+双击运行不会弹出黑色控制台窗口；`plotsmith.exe`（CLI）仍为控制台程序，便于管道与脚本使用。
+发布工作流会在打包前校验 exe 的 PE `Subsystem` 字段（2 = GUI），非 GUI 则构建失败。
+
 ## 3. 更新清单 `update.json`
 
 ```json

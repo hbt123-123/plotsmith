@@ -72,6 +72,21 @@ jobs:
       - name: Build release binaries
         run: cargo build --release --all-features -p ps-cli -p ps-gui
 
+      # 双击 GUI 不应出现黑色控制台：release 构建需为 Windows GUI 子系统（Subsystem = 2），
+      # 由 ps-gui/src/main.rs 的 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")] 保证。
+      - name: Verify plotsmith-gui.exe is a windowed GUI binary
+        shell: pwsh
+        run: |
+          $path = "target/release/plotsmith-gui.exe"
+          $bytes = [System.IO.File]::ReadAllBytes($path)
+          $peOffset = [BitConverter]::ToInt32($bytes, 0x3C)
+          # IMAGE_OPTIONAL_HEADER.Subsystem：PE 签名(4) + COFF 头(20) + 可选头偏移 68
+          $subsystem = [BitConverter]::ToUInt16($bytes, $peOffset + 4 + 20 + 68)
+          Write-Host "plotsmith-gui.exe Subsystem = $subsystem"
+          if ($subsystem -ne 2) {
+            throw "plotsmith-gui.exe 不是 Windows GUI 子系统（Subsystem=$subsystem，2=GUI / 3=控制台），运行时会弹出黑色控制台窗口"
+          }
+
       - name: Package portable archive
         shell: pwsh
         run: |
