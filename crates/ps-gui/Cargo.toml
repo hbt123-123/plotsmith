@@ -1,0 +1,25 @@
+[package]
+name = "ps-gui"
+description = "eframe/egui 桌面应用"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "plotsmith-gui"
+path = "src/main.rs"
+
+[features]
+default = ["serial"]
+# 真实串口连接（透传 ps-app/serial）
+serial = ["ps-app/serial"]
+
+[dependencies]
+ps-core.workspace = true
+ps-app.workspace = true
+ps-update.workspace = true
+tokio.workspace = true
+eframe = "0.31"
+egui = "0.31"
+rfd = "0.15"

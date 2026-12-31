@@ -1,0 +1,10 @@
+[package]
+name = "ps-geometry"
+description = "2D 路径与几何运算"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+ps-core.workspace = true

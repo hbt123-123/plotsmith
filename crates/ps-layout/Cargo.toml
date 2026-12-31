@@ -1,0 +1,20 @@
+[package]
+name = "ps-layout"
+description = "排版、分页与模板 → Artwork"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+ps-core.workspace = true
+ps-geometry.workspace = true
+ps-font.workspace = true
+ps-doc.workspace = true
+ps-raster.workspace = true
+ps-vector.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+image = { version = "0.25", default-features = false, features = ["png"] }

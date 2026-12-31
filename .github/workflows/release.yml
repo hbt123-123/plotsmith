@@ -1,25 +1,62 @@
 name: Release
 
-# 触发方式：推送版本标签（v*，如 v0.1.0）或在 Actions 页面手动运行（仅产出 artifact，不创建 Release）。
+# 触发：
+# - 推送到 main：自动生成补丁版本号（主.次.构建序号）并发布新 Release；
+# - 推送 v* 标签：按标签版本发布；
+# - 手动运行：同样走自动版本号。
 on:
   push:
-    tags:
-      - "v*"
+    branches: [main, master]
+    paths-ignore:
+      - "docs/**"
+      - "**/*.md"
+      - ".gitignore"
+      - ".workbuddy/**"
+  tags:
+    - "v*"
   workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: release-${{ github.ref }}
   cancel-in-progress: false
 
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  prepare:
+    name: Prepare version
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - id: meta
+        name: Compute release version
+        run: |
+          set -euo pipefail
+          base=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            version="${GITHUB_REF#refs/tags/v}"
+          else
+            major="${base%%.*}"
+            rest="${base#*.}"
+            minor="${rest%%.*}"
+            version="${major}.${minor}.${GITHUB_RUN_NUMBER}"
+          fi
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+          echo "tag=v${version}" >> "$GITHUB_OUTPUT"
+          echo "Release version: ${version}"
+
   build:
     name: ${{ matrix.archive }}
+    needs: prepare
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     strategy:
@@ -27,11 +64,17 @@ jobs:
       matrix:
         include:
           - os: windows-latest
-            archive: writing-machine-windows-x64.zip
+            archive: plotsmith-windows-x64.zip
+            platform: windows-x86_64
           - os: ubuntu-latest
-            archive: writing-machine-linux-x64.tar.gz
+            archive: plotsmith-linux-x64.tar.gz
+            platform: linux-x86_64
           - os: macos-latest
-            archive: writing-machine-macos-arm64.tar.gz
+            archive: plotsmith-macos-arm64.tar.gz
+            platform: macos-aarch64
+    env:
+      PLOTSMITH_BUILD_VERSION: ${{ needs.prepare.outputs.version }}
+      PLOTSMITH_UPDATE_REPO: ${{ github.repository }}
     steps:
       - uses: actions/checkout@v4
 
@@ -48,25 +91,24 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
 
       - name: Build release binaries
-        run: cargo build --release --all-features -p wm-cli -p wm-gui
+        run: cargo build --release --all-features -p ps-cli -p ps-gui
 
       - name: Package portable archive (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force dist | Out-Null
-          Copy-Item target/release/wm.exe dist/
-          Copy-Item target/release/wm-gui.exe dist/
-          Copy-Item README.md, LICENSE, docs/user-guide.md, docs/release.md dist/
           New-Item -ItemType Directory -Force dist/docs | Out-Null
-          Move-Item dist/user-guide.md, dist/release.md dist/docs/
+          Copy-Item target/release/plotsmith.exe dist/
+          Copy-Item target/release/plotsmith-gui.exe dist/
+          Copy-Item README.md, LICENSE dist/
+          Copy-Item docs/user-guide.md, docs/release.md dist/docs/
           Compress-Archive -Path dist/* -DestinationPath "${{ matrix.archive }}"
 
       - name: Package portable archive (Unix)
         if: runner.os != 'Windows'
         run: |
           mkdir -p dist/docs
-          cp target/release/wm target/release/wm-gui README.md LICENSE dist/
+          cp target/release/plotsmith target/release/plotsmith-gui README.md LICENSE dist/
           cp docs/user-guide.md docs/release.md dist/docs/
           tar -czf "${{ matrix.archive }}" -C dist .
 
@@ -78,19 +120,79 @@ jobs:
 
   publish:
     name: Publish GitHub Release
-    needs: build
-    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [prepare, build]
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
       contents: write
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+      TAG: ${{ needs.prepare.outputs.tag }}
+      NOTES: ${{ github.event.head_commit.message }}
     steps:
       - uses: actions/download-artifact@v4
         with:
           path: dist
           merge-multiple: true
 
+      - name: Generate update manifest (update.json)
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import hashlib
+          import json
+          import os
+          import pathlib
+          from datetime import datetime, timezone
+
+          version = os.environ["VERSION"]
+          tag = os.environ["TAG"]
+          repo = os.environ["GITHUB_REPOSITORY"]
+          dist = pathlib.Path("dist")
+
+          archives = {
+              "windows-x86_64": "plotsmith-windows-x64.zip",
+              "linux-x86_64": "plotsmith-linux-x64.tar.gz",
+              "macos-aarch64": "plotsmith-macos-arm64.tar.gz",
+          }
+          assets = {}
+          for platform, name in archives.items():
+              path = dist / name
+              if not path.is_file():
+                  print(f"skip missing asset: {name}")
+                  continue
+              data = path.read_bytes()
+              assets[platform] = {
+                  "url": f"https://github.com/{repo}/releases/download/{tag}/{name}",
+                  "sha256": hashlib.sha256(data).hexdigest(),
+                  "size": len(data),
+              }
+
+          if not assets:
+              raise SystemExit("没有可用的发布包")
+
+          notes = (os.environ.get("NOTES") or "").strip() or f"PlotSmith {version} 自动构建"
+          manifest = {
+              "version": version,
+              "pub_date": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+              "notes": notes,
+              "assets": assets,
+          }
+          (dist / "update.json").write_text(
+              json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8"
+          )
+          print(json.dumps(manifest, ensure_ascii=False, indent=2))
+          PY
+
       - uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
+          tag_name: ${{ needs.prepare.outputs.tag }}
+          name: PlotSmith v${{ needs.prepare.outputs.version }}
+          body: |
+            自动构建自 `${{ github.sha }}`（${{ github.ref_name }}）。
+
+            - 便携包（三平台）附带 `update.json` 更新清单
+            - 程序内「检查更新」与 `plotsmith update` 均以本 Release 为更新源
           files: dist/*
+          fail_on_unmatched_files: true
           generate_release_notes: true

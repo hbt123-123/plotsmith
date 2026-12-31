@@ -1,0 +1,27 @@
+[package]
+name = "ps-cli"
+description = "plotsmith 命令行（二进制 plotsmith）"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "plotsmith"
+path = "src/main.rs"
+
+[features]
+default = []
+# 真实串口下发（`plotsmith send`）：与 GUI 共用 ps-app 的 serial 入口（透传 ps-machine/serial）
+serial = ["ps-app/serial"]
+
+[dependencies]
+ps-core.workspace = true
+ps-app.workspace = true
+ps-update.workspace = true
+ps-machine.workspace = true
+ps-storage.workspace = true
+ps-font.workspace = true
+ps-gcode.workspace = true
+ps-layout.workspace = true
+tokio.workspace = true

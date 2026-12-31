@@ -1,0 +1,26 @@
+[package]
+name = "ps-app"
+description = "用例编排、会话状态与事件总线"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[features]
+default = []
+# 真实串口连接（`ConnectTarget::Serial` / `list_serial_ports`）
+serial = ["ps-machine/serial"]
+
+[dependencies]
+ps-core.workspace = true
+ps-gcode.workspace = true
+ps-machine.workspace = true
+ps-storage.workspace = true
+ps-layout.workspace = true
+ps-font.workspace = true
+ps-render.workspace = true
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+zip = { version = "2", default-features = false, features = ["deflate"] }
+sha2 = "0.10"

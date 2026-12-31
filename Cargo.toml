@@ -1,21 +1,22 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/wm-core",
-    "crates/wm-geometry",
-    "crates/wm-font",
-    "crates/wm-raster",
-    "crates/wm-vector",
-    "crates/wm-doc",
-    "crates/wm-layout",
-    "crates/wm-gcode",
-    "crates/wm-machine",
-    "crates/wm-storage",
-    "crates/wm-render",
-    "crates/wm-cloud",
-    "crates/wm-app",
-    "crates/wm-cli",
-    "crates/wm-gui",
+    "crates/ps-core",
+    "crates/ps-geometry",
+    "crates/ps-font",
+    "crates/ps-raster",
+    "crates/ps-vector",
+    "crates/ps-doc",
+    "crates/ps-layout",
+    "crates/ps-gcode",
+    "crates/ps-machine",
+    "crates/ps-storage",
+    "crates/ps-render",
+    "crates/ps-cloud",
+    "crates/ps-app",
+    "crates/ps-update",
+    "crates/ps-cli",
+    "crates/ps-gui",
 ]
 
 [workspace.package]
@@ -26,18 +27,19 @@ license = "Proprietary"
 
 [workspace.dependencies]
 # 内部 crate
-wm-core = { path = "crates/wm-core" }
-wm-geometry = { path = "crates/wm-geometry" }
-wm-font = { path = "crates/wm-font" }
-wm-raster = { path = "crates/wm-raster" }
-wm-vector = { path = "crates/wm-vector" }
-wm-doc = { path = "crates/wm-doc" }
-wm-layout = { path = "crates/wm-layout" }
-wm-gcode = { path = "crates/wm-gcode" }
-wm-machine = { path = "crates/wm-machine" }
-wm-storage = { path = "crates/wm-storage" }
-wm-render = { path = "crates/wm-render" }
-wm-app = { path = "crates/wm-app" }
+ps-core = { path = "crates/ps-core" }
+ps-geometry = { path = "crates/ps-geometry" }
+ps-font = { path = "crates/ps-font" }
+ps-raster = { path = "crates/ps-raster" }
+ps-vector = { path = "crates/ps-vector" }
+ps-doc = { path = "crates/ps-doc" }
+ps-layout = { path = "crates/ps-layout" }
+ps-gcode = { path = "crates/ps-gcode" }
+ps-machine = { path = "crates/ps-machine" }
+ps-storage = { path = "crates/ps-storage" }
+ps-render = { path = "crates/ps-render" }
+ps-app = { path = "crates/ps-app" }
+ps-update = { path = "crates/ps-update" }
 
 # 外部依赖（按里程碑逐步启用）
 serde = { version = "1", features = ["derive"] }

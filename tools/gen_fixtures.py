@@ -2,7 +2,7 @@
 """生成 `tests/fixtures/` 下的回归样例夹具。
 
 - SVG / DXF / DOCX / XLSX：脚本生成的最小但结构真实的样例；
-- G-code：从 `../tool/logs/wm-verify/` 复制已通过 CLI 验证的四固件输出（若存在）。
+- G-code：从 `../tool/logs/ps-verify/` 复制已通过 CLI 验证的四固件输出（若存在）。
 
 用法（在仓库根目录）：``python tools/gen_fixtures.py``
 """
@@ -15,7 +15,7 @@ import zipfile
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 OUT = ROOT / "tests" / "fixtures"
-VERIFY = ROOT.parent / "tool" / "logs" / "wm-verify"
+VERIFY = ROOT.parent / "tool" / "logs" / "ps-verify"
 
 SVG = """<?xml version="1.0" encoding="UTF-8"?>
 <svg xmlns="http://www.w3.org/2000/svg" width="80mm" height="60mm" viewBox="0 0 80 60">

@@ -1,6 +1,6 @@
-# writing-machine 用户手册
+# PlotSmith 用户手册
 
-> 适用版本：0.1.0（工程化 P0–P5）。桌面端二进制名为 `wm-gui`，命令行为 `wm`。
+> 适用版本：0.1.x。桌面端二进制为 `plotsmith-gui`，命令行为 `plotsmith`。
 > 本手册按「准备字库 → 连接设备 → 导入 → 排版 → 预检 → 模拟 → 导出/下发」的顺序说明；也适用于纯离线排版和导出 G-code。
 
 ## 1. 启动前准备
@@ -16,7 +16,7 @@
 字库目录查找顺序（GUI 与 CLI 一致）：
 
 1. `--font-dir` 命令行参数（仅 CLI）；
-2. 环境变量 `WM_FONT_DIR`；
+2. 环境变量 `PLOTSMITH_FONT_DIR`；
 3. GUI 记住的路径（数据目录下 `font_dir.json`）；
 4. 程序所在目录、当前工作目录下的 `gcodeFonts` / `runtime/gcodeFonts` 等候选位置。
 
@@ -24,9 +24,9 @@
 
 | 项 | 默认位置 / 取值 | 说明 |
 | --- | --- | --- |
-| 数据目录 | Windows `%APPDATA%\writing-machine`；Linux/macOS `~/.local/share/writing-machine` | 存放 `autosave.wmp`、`recent.json`、`font_dir.json` |
-| `WM_DATA_DIR` | 未设置 | 覆盖数据目录 |
-| `WM_FONT_DIR` | 未设置 | 指定 `gcodeFonts` 字库目录（优先于自动探测与记忆路径） |
+| 数据目录 | Windows `%APPDATA%\plotsmith`；Linux/macOS `~/.local/share/plotsmith` | 存放 `autosave.psm`、`recent.json`、`font_dir.json` |
+| `PLOTSMITH_DATA_DIR` | 未设置 | 覆盖数据目录 |
+| `PLOTSMITH_FONT_DIR` | 未设置 | 指定 `gcodeFonts` 字库目录（优先于自动探测与记忆路径） |
 | `runtime/default.properties` | 可选 | 放在程序工作目录/上级目录时作为默认参数（速度、抬落笔延时、固件等） |
 
 ### 1.3 启动
@@ -34,14 +34,14 @@
 ```bash
 # 从源码构建并运行（需 Rust 1.82+）
 cargo build --release --workspace --all-features
-./target/release/wm-gui            # Windows 为 target\release\wm-gui.exe
+./target/release/plotsmith-gui     # Windows 为 target\release\plotsmith-gui.exe
 ```
 
-从发布页下载的便携包解压后直接运行 `wm-gui.exe` / `wm-gui` 即可，无需安装。
+从发布页下载的便携包解压后直接运行 `plotsmith-gui.exe` / `plotsmith-gui` 即可，无需安装。
 
 ## 2. 界面速览
 
-- **顶栏**：项目名（有未保存修改时带 `*` 与黄色高亮）、项目按钮（新建 / 打开… / 保存 / 另存为… / 最近打开）、右侧「输出」路径（G-code 路径、PNG 路径）与「刷新预览 / 导出 G-code / 导出 PNG」；下方是十个处理标签页。
+- **顶栏**：项目名（有未保存修改时带 `*` 与黄色高亮）、项目按钮（新建 / 打开… / 保存 / 另存为… / 最近打开）、右侧「输出」路径（G-code 路径、PNG 路径）与「刷新预览 / 导出 G-code / 导出 PNG / 检查更新」；下方是十个处理标签页。
 - **左侧面板**：当前标签页参数、字库下拉与「字库目录…」、字库回退、页面设置（A4/A5/16开/32开或自定义毫米尺寸、四边边距）、「应用并预览」。
 - **中央面板**：矢量画布（工具条：翻页、适应页面、1:1、网格、空移、方向、工作区）→「作业模拟」卡片 →「作业预检」卡片。
 - **右侧面板**：机器控制（连接方式：仿真器 / 串口设备；固件、端口、波特率、连接/断开）、点动 X±/Y±、回零、写入机器设置、机器档案与安全限位、命令日志。
@@ -145,10 +145,10 @@ cargo build --release --workspace --all-features
 
 ## 9. 项目文件与自动保存
 
-- 项目文件扩展名 `.wmp`（zip 容器：`project.json` + 按 SHA-256 校验的内嵌文件资产），保存当前标签页、十个标签页全部参数、选中的字库/回退开关、固件与机器档案（含安全限位）、输出设置等。
+- 项目文件扩展名 `.psm`（zip 容器：`project.json` + 按 SHA-256 校验的内嵌文件资产），保存当前标签页、十个标签页全部参数、选中的字库/回退开关、固件与机器档案（含安全限位）、输出设置等。
 - **新建 / 打开… / 保存 / 另存为… / 最近打开**：顶栏按钮或快捷键；文件对话框为系统原生对话框。最近打开最多 10 条，失效路径自动剔除。
 - 标题栏与顶栏项目名后的 `*` 表示有未保存修改。有修改时执行新建、打开或关闭窗口，会弹出「保存 / 不保存 / 取消」三选一。
-- **自动保存**：有未保存修改时，停止操作 ≥5 秒（静默）或距上次写入 ≥60 秒时写入 `<数据目录>/autosave.wmp`；正常退出会清除自动保存。
+- **自动保存**：有未保存修改时，停止操作 ≥5 秒（静默）或距上次写入 ≥60 秒时写入 `<数据目录>/autosave.psm`；正常退出会清除自动保存。
 - **崩溃恢复**：异常退出后再次启动会弹出「恢复未保存的工作」，可选择「恢复」（恢复后项目尚未命名，请自行保存）或「丢弃」。
 
 ## 10. 快捷键
@@ -164,26 +164,38 @@ cargo build --release --workspace --all-features
 | 鼠标滚轮 | 缩放画布 |
 | 鼠标中键拖拽 | 平移画布 |
 
-## 11. 命令行（wm）速查
+## 11. 命令行（plotsmith）速查
 
 ```bash
-wm fonts  <dir>                                   # 列出并加载字库
-wm gcode  "文字" --font 宋 --font-dir gcodeFonts -o out.gcode
-wm render "文字" --font 宋 -o preview.png
-wm sim    out.gcode                               # 协议仿真器验证
-wm send   /dev/ttyUSB0 out.gcode --firmware grbl  # 真实串口下发（wm-cli 启用 serial）
-wm selfcheck --font-dir gcodeFonts                # 20 项功能自检
+plotsmith fonts  <dir>                                   # 列出并加载字库
+plotsmith gcode  "文字" --font 宋 --font-dir gcodeFonts -o out.gcode
+plotsmith render "文字" --font 宋 -o preview.png
+plotsmith sim    out.gcode                               # 协议仿真器验证
+plotsmith send   out.gcode --port /dev/ttyUSB0 --baud 115200 --firmware grbl  # 真实串口下发（ps-cli 启用 serial）
+plotsmith update [--check]                               # 检查 / 安装新版本
+plotsmith selfcheck --font-dir gcodeFonts                # 20 项功能自检
 ```
 
-未指定 `--font-dir` 时依次探测 `WM_FONT_DIR`、`gcodeFonts`、`runtime/gcodeFonts` 等位置。
+未指定 `--font-dir` 时依次探测 `PLOTSMITH_FONT_DIR`、`gcodeFonts`、`runtime/gcodeFonts` 等位置。
 
-## 12. 常见问题
+## 12. 自动更新
 
-- **启动提示未找到字库 / 字体下拉为空**：点击「选择 gcodeFonts 目录…」选中含有 `.gfont` 文件的目录；若提示“目录中没有可用的 .gfont 字库”，确认选的是 `gcodeFonts` 根目录而非其子目录，或设置环境变量 `WM_FONT_DIR`。
+- 桌面端顶栏点击「检查更新」：显示当前版本、更新源与最新版本说明；发现新版本后点「下载并安装」，完成后点「立即重启」。
+- 命令行：`plotsmith update` 检查并安装；`plotsmith update --check` 只检查不安装。
+- 更新源是 GitHub Release 资产中的 `update.json`，默认地址为
+  `https://github.com/hbt123-123/plotsmith/releases/latest/download/update.json`；可用
+  `PLOTSMITH_UPDATE_URL`（完整清单地址）或 `PLOTSMITH_UPDATE_REPO`（`owner/repo`）覆盖。
+- 安装会替换程序同目录下的 `plotsmith` / `plotsmith-gui`，并校验压缩包 SHA-256；Windows 上旧文件会被重命名为
+  `*.old`，下次安装时自动清理。
+- 从源码 `cargo run` 运行的调试版没有发布版本号，检查更新可能提示有新版本；发布版不受影响。
+
+## 13. 常见问题
+
+- **启动提示未找到字库 / 字体下拉为空**：点击「选择 gcodeFonts 目录…」选中含有 `.gfont` 文件的目录；若提示“目录中没有可用的 .gfont 字库”，确认选的是 `gcodeFonts` 根目录而非其子目录，或设置环境变量 `PLOTSMITH_FONT_DIR`。
 - **排版后预览提示失败**：检查是否已加载字库、输入文本是否为空、图像/矢量文件是否有效、页面内容区（页面 − 边距）是否为正。
 - **预检报越界**：在画布勾选「工作区」查看红色越界笔画；在右侧放宽机器工作宽高、调整坐标变换/原点，或缩小页面/增大边距。
 - **无法下发**：先看预检卡片中的阻塞错误；仅有告警时需在确认框点击「仍然下发」；确认已连接设备（未连接时下发按钮会提示）。
 - **串口列表为空**：安装串口驱动、确认设备已插入，在 Windows 设备管理器 / Linux `ls /dev/tty*` 中确认端口存在后点击「刷新」；Linux 下确认当前用户有串口访问权限（如 `dialout` 组）。
 - **PDF 无法导入**：暂未支持，请先把 PDF 页转成图片再导入（边缘图 / 单线字）。
 - **画布很卡**：关闭「方向 / 空移 / 网格」，或缩放到更大比例；笔画超过 2 万的文档会自动按视口裁剪与抽稀。
-- **更换电脑后字库找不到**：字库路径是记住在各自机器的数据目录 `font_dir.json` 中的，请在新机器上重新选择一次字库目录，或使用 `WM_FONT_DIR`。
+- **更换电脑后字库找不到**：字库路径是记住在各自机器的数据目录 `font_dir.json` 中的，请在新机器上重新选择一次字库目录，或使用 `PLOTSMITH_FONT_DIR`。
