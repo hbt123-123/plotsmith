@@ -15,10 +15,13 @@ CI 定义见 [`.github/workflows/release.yml`](../.github/workflows/release.yml)
 发布任务会：
 
 1. 计算版本号并注入构建环境变量 `PLOTSMITH_BUILD_VERSION`；
-2. 三平台分别执行 `cargo build --release --all-features -p ps-cli -p ps-gui`；
+2. Windows / Linux 分别执行 `cargo build --release --all-features -p ps-cli -p ps-gui`；
 3. 打包便携包并上传 artifact；
-4. 下载全部 artifact，计算每个压缩包的 SHA-256，生成 `update.json`；
-5. 以该版本号创建 GitHub Release，附带三个压缩包和 `update.json`。
+4. 下载产物，由 `tools/gen_update_manifest.py` 计算 SHA-256 并生成 `update.json`；
+5. 以该版本号创建 GitHub Release，附带压缩包和 `update.json`。
+
+macOS 构建是独立任务（`continue-on-error`）：运行器排队较久时不会阻塞 Windows/Linux 发布；
+构建成功后由 `publish-macos` 任务追加 `plotsmith-macos-arm64.tar.gz` 并刷新 `update.json`。
 
 ## 2. 发布产物
 
