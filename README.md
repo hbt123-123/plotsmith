@@ -99,12 +99,11 @@ plotsmith/
 
 ## 自动构建与自动更新
 
-- 推送到 `main` 分支（且改动包含代码）会自动构建三平台便携包并发布到
-  [Releases](https://github.com/hbt123-123/plotsmith/releases)：`plotsmith-windows-x64.zip`、
-  `plotsmith-linux-x64.tar.gz`、`plotsmith-macos-arm64.tar.gz`。
+- 推送到 `main` 分支（且改动包含代码）会自动构建 **Windows x64** 便携包并发布到
+  [Releases](https://github.com/hbt123-123/plotsmith/releases)：`plotsmith-windows-x64.zip`。
 - 每次发布同时生成 `update.json` 更新清单，作为程序的更新源：
   `https://github.com/hbt123-123/plotsmith/releases/latest/download/update.json`。
-- 桌面端顶栏「检查更新」、命令行 `plotsmith update` 均从该清单读取版本，下载对应平台压缩包、
+- 桌面端顶栏「检查更新」、命令行 `plotsmith update` 均从该清单读取版本，下载压缩包、
   校验 SHA-256 后替换同目录可执行文件并支持立即重启。
 - 推送 `v*` 标签可按手写版本号发布；自定义更新源可用 `PLOTSMITH_UPDATE_URL` 或
   `PLOTSMITH_UPDATE_REPO` 覆盖。

@@ -5,8 +5,7 @@ name: Release
 # - 推送 v* 标签：按标签版本发布；
 # - 手动运行：同样走自动版本号。
 #
-# 发布策略：Windows / Linux 构建完成即创建 Release（不等待 macOS 运行器排队），
-# macOS 构建成功后由 publish-macos 任务补齐资产并刷新 update.json。
+# 只发布 Windows x64 便携包；Linux / macOS 可自行从源码构建。
 on:
   push:
     branches: [main, master]
@@ -16,14 +15,12 @@ on:
       - "docs/**"
       - "**/*.md"
       - ".gitignore"
-      - ".workbuddy/**"
   workflow_dispatch:
 
 permissions:
   contents: read
 
-# 不做工作流级并发限制：每次推送都用独立版本号发布，
-# 避免某次 macOS 运行器排队把后续发布一起堵住。
+# 不做工作流级并发限制：每次推送都用独立版本号发布。
 env:
   CARGO_TERM_COLOR: always
 
@@ -56,30 +53,15 @@ jobs:
           echo "Release version: ${version}"
 
   build:
-    name: ${{ matrix.archive }}
+    name: Windows x64
     needs: prepare
-    runs-on: ${{ matrix.os }}
+    runs-on: windows-latest
     timeout-minutes: 45
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: windows-latest
-            archive: plotsmith-windows-x64.zip
-          # 固定较老的 Ubuntu 基座，保证产物在常见发行版上可运行（glibc ≥ 2.35）
-          - os: ubuntu-22.04
-            archive: plotsmith-linux-x64.tar.gz
     env:
       PLOTSMITH_BUILD_VERSION: ${{ needs.prepare.outputs.version }}
       PLOTSMITH_UPDATE_REPO: ${{ github.repository }}
     steps:
       - uses: actions/checkout@v4
-
-      - name: Install Linux system dependencies
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y pkg-config libudev-dev libxkbcommon-dev
 
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1
         with:
@@ -90,8 +72,7 @@ jobs:
       - name: Build release binaries
         run: cargo build --release --all-features -p ps-cli -p ps-gui
 
-      - name: Package portable archive (Windows)
-        if: runner.os == 'Windows'
+      - name: Package portable archive
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force dist/docs | Out-Null
@@ -99,55 +80,12 @@ jobs:
           Copy-Item target/release/plotsmith-gui.exe dist/
           Copy-Item README.md, LICENSE dist/
           Copy-Item docs/user-guide.md, docs/release.md dist/docs/
-          Compress-Archive -Path dist/* -DestinationPath "${{ matrix.archive }}"
-
-      - name: Package portable archive (Linux)
-        if: runner.os == 'Linux'
-        run: |
-          mkdir -p dist/docs
-          cp target/release/plotsmith target/release/plotsmith-gui README.md LICENSE dist/
-          cp docs/user-guide.md docs/release.md dist/docs/
-          tar -czf "${{ matrix.archive }}" -C dist .
+          Compress-Archive -Path dist/* -DestinationPath "plotsmith-windows-x64.zip"
 
       - uses: actions/upload-artifact@v4
         with:
-          name: ${{ matrix.archive }}
-          path: ${{ matrix.archive }}
-          if-no-files-found: error
-
-  macos:
-    name: macOS arm64
-    needs: prepare
-    runs-on: macos-latest
-    timeout-minutes: 45
-    # macOS 运行器排队较久；失败或被取消时不阻塞 Windows/Linux 发布。
-    continue-on-error: true
-    env:
-      PLOTSMITH_BUILD_VERSION: ${{ needs.prepare.outputs.version }}
-      PLOTSMITH_UPDATE_REPO: ${{ github.repository }}
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1
-        with:
-          toolchain: stable
-
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
-
-      - name: Build release binaries
-        run: cargo build --release --all-features -p ps-cli -p ps-gui
-
-      - name: Package portable archive (macOS)
-        run: |
-          mkdir -p dist/docs
-          cp target/release/plotsmith target/release/plotsmith-gui README.md LICENSE dist/
-          cp docs/user-guide.md docs/release.md dist/docs/
-          tar -czf plotsmith-macos-arm64.tar.gz -C dist .
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: plotsmith-macos-arm64.tar.gz
-          path: plotsmith-macos-arm64.tar.gz
+          name: plotsmith-windows-x64.zip
+          path: plotsmith-windows-x64.zip
           if-no-files-found: error
 
   publish:
@@ -179,40 +117,8 @@ jobs:
           body: |
             自动构建自 `${{ github.sha }}`（${{ github.ref_name }}）。
 
-            - 便携包附带 `update.json` 更新清单
+            - Windows x64 便携包附带 `update.json` 更新清单
             - 程序内「检查更新」与 `plotsmith update` 均以本 Release 为更新源
-            - macOS 包在构建完成后自动补齐
           files: dist/*
           fail_on_unmatched_files: true
           generate_release_notes: true
-
-  publish-macos:
-    name: Attach macOS build
-    needs: [prepare, publish, macos]
-    if: needs.macos.result == 'success'
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    permissions:
-      contents: write
-    env:
-      VERSION: ${{ needs.prepare.outputs.version }}
-      TAG: ${{ needs.prepare.outputs.tag }}
-      NOTES: ${{ github.event.head_commit.message }}
-      GH_TOKEN: ${{ github.token }}
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/download-artifact@v4
-        with:
-          path: dist
-          merge-multiple: true
-
-      - name: Refresh update manifest with macOS asset
-        run: python3 tools/gen_update_manifest.py dist
-
-      - name: Upload macOS asset and manifest
-        run: |
-          gh release upload "${TAG}" \
-            dist/plotsmith-macos-arm64.tar.gz \
-            dist/update.json \
-            --clobber

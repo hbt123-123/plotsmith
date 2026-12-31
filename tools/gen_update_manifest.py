@@ -6,8 +6,8 @@
     VERSION=0.1.42 TAG=v0.1.42 GITHUB_REPOSITORY=owner/repo \
         python3 tools/gen_update_manifest.py dist
 
-脚本会扫描 `dist/` 下存在的平台压缩包，计算 SHA-256 并写入 `dist/update.json`；
-缺失的平台自动跳过，因此可以先发布 Windows/Linux，等 macOS 构建完成后再补传。
+脚本会扫描 `dist/` 下存在的平台压缩包，计算 SHA-256 并写入 `dist/update.json`。
+目前只发布 Windows x64；其他平台缺失时自动跳过。
 """
 from __future__ import annotations
 
@@ -21,8 +21,6 @@ from datetime import datetime, timezone
 # 平台标识（与 ps-update 的 platform_key 一致）→ 发布包文件名
 ARCHIVES = {
     "windows-x86_64": "plotsmith-windows-x64.zip",
-    "linux-x86_64": "plotsmith-linux-x64.tar.gz",
-    "macos-aarch64": "plotsmith-macos-arm64.tar.gz",
 }
 
 
