@@ -82,7 +82,13 @@ fn print_help() {
   --start-gcode CODE / --end-gcode CODE   自定义起止代码（`;` 分隔多条）
 
 render 选项:
-  --width PX / --height PX           输出图尺寸（默认 900x1200）"
+  --width PX / --height PX           输出图尺寸（默认 900x1200）
+  --page N                           导出第 N 页（1 起；默认第 1 页）
+  --all-pages                        逐页导出全部页面（输出名追加 _p1/_p2…）
+
+说明:
+  - 缺字不再静默跳过：stderr 打印缺字清单并以退出码 3 结束（加 --allow-missing 可仅告警）；
+  - --font-text 回退时优先使用 --font 指定的主字库，全角标点只按相同码位回退。"
     );
 }
 
@@ -98,6 +104,69 @@ fn parse_args(args: &[String]) -> Result<(HashMap<String, String>, Vec<String>),
         "vector",
         "no-grid",
         "curve-fit",
+        "all-pages",
+        "allow-missing",
+        "check",
+    ];
+    const KNOWN_OPTS: &[&str] = &[
+        "defaults",
+        "firmware",
+        "feed",
+        "jog",
+        "start-gcode",
+        "end-gcode",
+        "font-dir",
+        "font",
+        "font-text",
+        "page",
+        "left",
+        "right",
+        "top",
+        "bottom",
+        "template",
+        "output",
+        "o",
+        "width",
+        "height",
+        "grid",
+        "rows",
+        "cols",
+        "row-gap",
+        "col-gap",
+        "font-size",
+        "table",
+        "cell-gap",
+        "no-grid",
+        "bg-alpha",
+        "align",
+        "line-height",
+        "spacing",
+        "first-indent",
+        "hang-indent",
+        "image-mode",
+        "turd",
+        "threshold",
+        "thin",
+        "thin-thr",
+        "smooth",
+        "simplify",
+        "detail",
+        "strength",
+        "min",
+        "max",
+        "lines-per-mm",
+        "scan-mode",
+        "max-size",
+        "vector",
+        "curve-fit",
+        "runtime-dir",
+        "port",
+        "baud",
+        "url",
+        "check",
+        "all-pages",
+        "allow-missing",
+        "help",
     ];
     let mut opts = HashMap::new();
     let mut positional = Vec::new();
@@ -124,6 +193,12 @@ fn parse_args(args: &[String]) -> Result<(HashMap<String, String>, Vec<String>),
             continue;
         }
         if let Some(rest) = arg.strip_prefix("--") {
+            let key = rest.split_once('=').map(|(k, _)| k).unwrap_or(rest);
+            if !KNOWN_OPTS.contains(&key) {
+                return Err(format!(
+                    "未知参数 --{key}（运行 `plotsmith help` 查看可用选项）"
+                ));
+            }
             if let Some((k, v)) = rest.split_once('=') {
                 opts.insert(k.to_string(), v.to_string());
             } else if BOOL_FLAGS.contains(&rest) {
@@ -308,11 +383,13 @@ fn build_app(opts: &HashMap<String, String>) -> Result<(AppService, PageTemplate
     // 页面模板
     let mut template = PageTemplate::default();
     if let Some(page) = opts.get("page") {
-        let (w, h) = page
-            .split_once(['x', 'X', '*'])
-            .ok_or_else(|| format!("--page 格式应为 WxH（如 209x296）: {page}"))?;
-        template.width = w.parse().map_err(|_| format!("无效页宽: {w}"))?;
-        template.height = h.parse().map_err(|_| format!("无效页高: {h}"))?;
+        if let Some((w, h)) = page.split_once(['x', 'X', '*']) {
+            template.width = w.parse().map_err(|_| format!("无效页宽: {w}"))?;
+            template.height = h.parse().map_err(|_| format!("无效页高: {h}"))?;
+        } else if page.parse::<usize>().is_err() {
+            return Err(format!("--page 格式应为 WxH（如 209x296）: {page}"));
+        }
+        // 纯整数由 render 子命令解释为页码（--page N）；其余命令忽略
     }
     let num = |key: &str, target: &mut f64| -> Result<(), String> {
         if let Some(v) = opts.get(key) {
@@ -324,7 +401,35 @@ fn build_app(opts: &HashMap<String, String>) -> Result<(AppService, PageTemplate
     num("right", &mut template.right)?;
     num("top", &mut template.top)?;
     num("bottom", &mut template.bottom)?;
-
+    if !template.width.is_finite()
+        || !template.height.is_finite()
+        || template.width <= 0.0
+        || template.height <= 0.0
+    {
+        return Err(format!(
+            "页面尺寸必须为正数: {}×{} mm",
+            template.width, template.height
+        ));
+    }
+    for (name, value) in [
+        ("left", template.left),
+        ("right", template.right),
+        ("top", template.top),
+        ("bottom", template.bottom),
+    ] {
+        if !value.is_finite() || value < 0.0 {
+            return Err(format!("--{name} 边距不能为负数: {value}"));
+        }
+    }
+    if template.left + template.right >= template.width
+        || template.top + template.bottom >= template.height
+    {
+        return Err(format!(
+            "页边距过大：内容区 {}×{} mm 必须为正",
+            template.width - template.left - template.right,
+            template.height - template.top - template.bottom
+        ));
+    }
     Ok((app, template))
 }
 
@@ -343,6 +448,17 @@ fn build_job(
     if let Some(path) = opts.get("template") {
         let tpl = CopyTemplate::load(Path::new(path))
             .map_err(|e| format!("读取模板 {path} 失败: {e}"))?;
+        if !tpl.items.iter().any(|it| {
+            !it.text.trim().is_empty()
+                && it.w > 0.0
+                && it.h > 0.0
+                && it.x.is_finite()
+                && it.y.is_finite()
+        }) {
+            return Err(format!(
+                "模板 {path} 没有可绘制内容：items 为空或文本框缺少有效 text/尺寸"
+            ));
+        }
         return Ok(CliJob::Template(tpl));
     }
 
@@ -424,7 +540,7 @@ fn build_job(
                 gray_threshold: numu8("thin", 75)?,
             }),
             "squiggle" => ImageMode::Squiggle(SquiggleParams {
-                lines_per_mm: numf("lines-per-mm", 2.0)?,
+                lines_per_mm: numf("lines-per-mm", 0.5)?,
                 strength: numf("strength", 6.0)?,
                 detail: numf("detail", 1.475)?,
                 smooth: numf("smooth", 130.5)?,
@@ -432,7 +548,7 @@ fn build_job(
                 brightness_max: numu8("max", 255)?,
             }),
             "lines" => ImageMode::Lines(LinesParams {
-                tool_size: numf("lines-per-mm", 3.0)?,
+                tool_size: numf("lines-per-mm", 0.5)?,
                 scan_mode: match opts
                     .get("scan-mode")
                     .map(|s| s.as_str())
@@ -530,9 +646,19 @@ fn cmd_fonts(opts: &HashMap<String, String>, positional: &[String]) -> Result<()
         .map(PathBuf::from)
         .or_else(|| opts.get("font-dir").map(PathBuf::from))
         .ok_or_else(|| "用法: plotsmith fonts <dir>".to_string())?;
+    if !dir.is_dir() {
+        return Err(format!("字库目录不存在：{}", dir.display()));
+    }
     let (library, report) = FontLibrary::scan_dir_reporting(&dir).map_err(|e| e.to_string())?;
+    if library.is_empty() {
+        return Err(format!(
+            "目录中没有可用的 .gfont 字库：{}（跳过/失败 {} 个）",
+            dir.display(),
+            report.len()
+        ));
+    }
     println!(
-        "字库目录: {}（成功 {}，失败 {}）",
+        "字库目录: {}（成功 {}，跳过/失败 {}）",
         dir.display(),
         library.len(),
         report.len()
@@ -559,10 +685,66 @@ fn cmd_fonts(opts: &HashMap<String, String>, positional: &[String]) -> Result<()
     Ok(())
 }
 
-fn cmd_gcode(opts: &HashMap<String, String>, positional: &[String]) -> Result<(), String> {
+/// 读取文本类输入内容（用于空文本校验）。
+fn source_text(input: &SourceInput) -> Result<String, String> {
+    match input {
+        SourceInput::Text(text) => Ok(text.clone()),
+        SourceInput::File(path) => {
+            std::fs::read_to_string(path).map_err(|e| format!("读取 {} 失败: {e}", path.display()))
+        }
+        SourceInput::Bytes { data, .. } => Ok(String::from_utf8_lossy(data).into_owned()),
+    }
+}
+
+/// 校验文本/格子类输入非空（纯空白视为没有可绘制内容）。
+fn validate_drawable(job: &CliJob, input: &SourceInput) -> Result<(), String> {
+    match job {
+        CliJob::Layout(LayoutParams::Text(_))
+        | CliJob::Layout(LayoutParams::FontText(_))
+        | CliJob::Layout(LayoutParams::Grid(_)) => {
+            let text = source_text(input)?;
+            if text.trim().is_empty() {
+                return Err("没有可绘制内容：输入文本为空或仅包含空白".into());
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// 打印缺字/回退诊断并计算退出码（缺字且未加 --allow-missing 时返回 3）。
+fn report_layout_diagnostics(opts: &HashMap<String, String>, artwork: &Artwork) -> i32 {
+    if !artwork.missing_glyphs.is_empty() {
+        eprintln!(
+            "plotsmith: 缺 {} 字：{}（已留空；可更换字库或使用 --font-text 字库回退）",
+            artwork.missing_glyphs.len(),
+            artwork.missing_summary()
+        );
+        if !opts.contains_key("allow-missing") {
+            return 3;
+        }
+    }
+    if !artwork.fallback_glyphs.is_empty() {
+        eprintln!(
+            "plotsmith: 已从其它字库回退 {} 字：{}",
+            artwork.fallback_glyphs.len(),
+            artwork.fallback_summary()
+        );
+    }
+    0
+}
+
+fn cmd_gcode(opts: &HashMap<String, String>, positional: &[String]) -> Result<i32, String> {
+    if opts
+        .get("page")
+        .is_some_and(|v| !v.contains(['x', 'X', '*']) && v.parse::<usize>().is_ok())
+    {
+        return Err("--page 页码仅用于 render；gcode 的 --page 需为 WxH 页面尺寸".into());
+    }
     let (mut app, template) = build_app(opts)?;
     let job = build_job(opts, positional, template)?;
     let input = build_input(positional)?;
+    validate_drawable(&job, &input)?;
     if app.fonts.is_empty() {
         eprintln!("plotsmith: 未找到字库（用 --font-dir 指定 gcodeFonts 目录）");
     }
@@ -574,7 +756,9 @@ fn cmd_gcode(opts: &HashMap<String, String>, positional: &[String]) -> Result<()
             let artwork = app
                 .process_template(&tpl)
                 .map_err(|e| format!("模板排版失败: {e}"))?;
+            let toolpath = app.plan_artwork(&artwork);
             let text = app.export_artwork_gcode(&artwork);
+            app.toolpath = Some(toolpath);
             app.last_gcode = Some(text.clone());
             text
         }
@@ -597,13 +781,30 @@ fn cmd_gcode(opts: &HashMap<String, String>, positional: &[String]) -> Result<()
         lines,
         gcode.len()
     );
-    Ok(())
+    Ok(report_layout_diagnostics(opts, artwork))
 }
 
-fn cmd_render(opts: &HashMap<String, String>, positional: &[String]) -> Result<(), String> {
+/// `--all-pages` 时给输出文件名追加 `_pN`。
+fn page_output_path(out: &str, page_no: usize) -> String {
+    let path = Path::new(out);
+    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("out");
+    let name = match path.extension().and_then(|e| e.to_str()) {
+        Some(ext) if !ext.is_empty() => format!("{stem}_p{page_no}.{ext}"),
+        _ => format!("{stem}_p{page_no}"),
+    };
+    match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => {
+            parent.join(name).to_string_lossy().into_owned()
+        }
+        _ => name,
+    }
+}
+
+fn cmd_render(opts: &HashMap<String, String>, positional: &[String]) -> Result<i32, String> {
     let (mut app, template) = build_app(opts)?;
     let job = build_job(opts, positional, template)?;
     let input = build_input(positional)?;
+    validate_drawable(&job, &input)?;
     let artwork = match job {
         CliJob::Layout(layout) => app
             .process(&input, &layout)
@@ -624,24 +825,67 @@ fn cmd_render(opts: &HashMap<String, String>, positional: &[String]) -> Result<(
         .transpose()
         .map_err(|_| "--height 需要整数".to_string())?
         .unwrap_or(1200);
-    let png = app
-        .render_png(&artwork, width, height)
-        .map_err(|e| format!("渲染失败: {e}"))?;
     let out = opts
         .get("o")
         .or_else(|| opts.get("output"))
         .cloned()
         .unwrap_or_else(|| "out.png".to_string());
-    std::fs::write(&out, &png).map_err(|e| format!("写入 {out} 失败: {e}"))?;
-    println!(
-        "已生成 {out}：{}×{}，{} 页 / {} 笔画，{} 字节",
-        width,
-        height,
-        artwork.pages.len(),
-        artwork.stroke_count(),
-        png.len()
-    );
-    Ok(())
+    let page_count = artwork.pages.len().max(1);
+    let all_pages = opts.contains_key("all-pages");
+    let page_sel = match opts.get("page") {
+        Some(v) if !v.contains(['x', 'X', '*']) => Some(
+            v.parse::<usize>()
+                .map_err(|_| format!("--page 需要页码整数（从 1 开始）: {v}"))?,
+        ),
+        _ => None,
+    };
+    if all_pages && page_sel.is_some() {
+        return Err("--page 与 --all-pages 不能同时使用".into());
+    }
+    let pages: Vec<usize> = if all_pages {
+        (0..page_count).collect()
+    } else {
+        let p = page_sel.unwrap_or(1);
+        if p == 0 || p > page_count {
+            return Err(format!(
+                "--page {p} 超出范围：共 {page_count} 页（页码从 1 开始）"
+            ));
+        }
+        vec![p - 1]
+    };
+    if !all_pages && page_sel.is_none() && page_count > 1 {
+        eprintln!(
+            "plotsmith: 共 {page_count} 页，仅导出第 1 页；使用 --page N 或 --all-pages 导出其余页"
+        );
+    }
+    for &idx in &pages {
+        let png = app
+            .render_page_png(&artwork, idx, width, height)
+            .map_err(|e| format!("渲染失败: {e}"))?;
+        let target = if all_pages {
+            page_output_path(&out, idx + 1)
+        } else {
+            out.clone()
+        };
+        std::fs::write(&target, &png).map_err(|e| format!("写入 {target} 失败: {e}"))?;
+        if all_pages {
+            println!(
+                "已生成 {target}：{width}×{height}，第 {}/{} 页 / {} 笔画，{} 字节",
+                idx + 1,
+                page_count,
+                artwork.pages[idx].strokes.len(),
+                png.len()
+            );
+        } else {
+            println!(
+                "已生成 {target}：{width}×{height}，{page_count} 页 / {} 笔画，{} 字节（第 {} 页）",
+                artwork.stroke_count(),
+                png.len(),
+                idx + 1
+            );
+        }
+    }
+    Ok(report_layout_diagnostics(opts, &artwork))
 }
 
 fn cmd_sim(opts: &HashMap<String, String>, positional: &[String]) -> Result<(), String> {
@@ -748,7 +992,7 @@ fn cmd_send(opts: &HashMap<String, String>, positional: &[String]) -> Result<(),
         // 文件已是完整 G-code 程序：逐行原样发送（不走 run_job 的 begin/end 包装）
         for line in script.lines() {
             let line = line.trim();
-            if line.is_empty() {
+            if line.is_empty() || line.starts_with(';') {
                 continue;
             }
             app.send_raw(line)
@@ -876,7 +1120,7 @@ fn cmd_selfcheck(opts: &HashMap<String, String>) -> i32 {
                     !library.is_empty(),
                     "fonts",
                     &format!(
-                        "{}：成功 {} 个，损坏 {} 个，字形合计 {}",
+                        "{}：成功 {} 个，跳过/失败 {} 个，字形合计 {}",
                         dir.display(),
                         library.len(),
                         bad.len(),
@@ -1176,6 +1420,14 @@ fn main() -> ExitCode {
     } else {
         Vec::new()
     };
+    // 子命令 --help / -h：打印帮助并成功退出（不能把 --help 当成输入文本渲染）
+    if opts.get("help").map(String::as_str) == Some("true")
+        && command.is_some()
+        && command != Some("help")
+    {
+        print_help();
+        return ExitCode::SUCCESS;
+    }
 
     let result: Result<i32, String> = match command {
         None | Some("help") | Some("--help") | Some("-h") => {
@@ -1187,8 +1439,8 @@ fn main() -> ExitCode {
             Ok(0)
         }
         Some("fonts") => cmd_fonts(&opts, &rest).map(|_| 0),
-        Some("gcode") => cmd_gcode(&opts, &rest).map(|_| 0),
-        Some("render") => cmd_render(&opts, &rest).map(|_| 0),
+        Some("gcode") => cmd_gcode(&opts, &rest),
+        Some("render") => cmd_render(&opts, &rest),
         Some("sim") => cmd_sim(&opts, &rest).map(|_| 0),
         Some("send") => cmd_send(&opts, &rest).map(|_| 0),
         Some("selfcheck") => Ok(cmd_selfcheck(&opts)),

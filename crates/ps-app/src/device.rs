@@ -346,15 +346,27 @@ fn banner_firmware(line: &str) -> Option<Firmware> {
 
 /// 尽力识别串口对端固件：软复位读横幅 → `V`（EBB）→ `M115`（Marlin）。
 ///
+/// 区分两类失败并给出可操作提示：
+/// - 串口已打开但全程无任何应答：检查端口、波特率与接线/供电；
+/// - 有应答但不符合已知固件横幅：请手动选择固件类型。
+///
 /// K_AT 与 Marlin 使用同一套 G-code 方言，自动识别只能判定为 Marlin；
 /// 需要 KAT 专有行为时请在界面手动选择固件。
 async fn detect_firmware(transport: &mut dyn Transport) -> Result<Firmware> {
+    let mut got_any = false;
+    let mut saw_any_line = |line: &str| {
+        if !line.trim().is_empty() {
+            got_any = true;
+        }
+    };
+
     // 1) Grbl：软复位 0x18 后输出 `Grbl x.y` 横幅（可能夹带空行/多行提示）。
     let _ = transport.write_bytes(&[0x18]).await;
-    for _ in 0..4 {
-        let Some(line) = read_line_timeout(transport, Duration::from_millis(600)).await else {
+    for _ in 0..3 {
+        let Some(line) = read_line_timeout(transport, Duration::from_millis(250)).await else {
             break;
         };
+        saw_any_line(&line);
         if let Some(fw) = banner_firmware(&line) {
             return Ok(fw);
         }
@@ -363,10 +375,11 @@ async fn detect_firmware(transport: &mut dyn Transport) -> Result<Firmware> {
     // 2) EBB：`V` 回复 `EBB Version x.y.z`。若有上一步延迟到达的其它固件横幅，
     //    按其真实类型返回，绝不一律当作 EBB。
     if transport.write_line("V\n").await.is_ok() {
-        for _ in 0..4 {
-            let Some(line) = read_line_timeout(transport, Duration::from_millis(600)).await else {
+        for _ in 0..3 {
+            let Some(line) = read_line_timeout(transport, Duration::from_millis(250)).await else {
                 break;
             };
+            saw_any_line(&line);
             if let Some(fw) = banner_firmware(&line) {
                 return Ok(fw);
             }
@@ -377,10 +390,11 @@ async fn detect_firmware(transport: &mut dyn Transport) -> Result<Firmware> {
     //    仅接受 Marlin/KAT 横幅（KAT 与 Marlin 同方言，按 Marlin 处理）。
     if transport.write_line("M115\n").await.is_ok() {
         let mut found = false;
-        for _ in 0..12 {
-            let Some(line) = read_line_timeout(transport, Duration::from_millis(800)).await else {
+        for _ in 0..6 {
+            let Some(line) = read_line_timeout(transport, Duration::from_millis(350)).await else {
                 break;
             };
+            saw_any_line(&line);
             if matches!(
                 banner_firmware(&line),
                 Some(Firmware::Marlin | Firmware::Kat)
@@ -396,9 +410,15 @@ async fn detect_firmware(transport: &mut dyn Transport) -> Result<Firmware> {
         }
     }
 
-    Err(Error::Machine(
-        "无法自动识别固件，请手动选择固件类型".into(),
-    ))
+    if got_any {
+        Err(Error::Machine(
+            "设备有应答但无法识别固件类型，请手动选择固件类型后重试".into(),
+        ))
+    } else {
+        Err(Error::Machine(
+            "串口已打开但设备无应答，请检查端口、波特率与接线（或确认设备已上电）".into(),
+        ))
+    }
 }
 
 #[cfg(test)]
@@ -485,6 +505,29 @@ mod tests {
             // 用 4 个空行消耗复位后的横幅读取，模拟真正的横幅延迟到 V 阶段才到达
             vec![String::new(); 4]
         }
+    }
+
+    struct SilentDevice;
+
+    impl DeviceSim for SilentDevice {
+        fn name(&self) -> &'static str {
+            "silent"
+        }
+
+        fn on_line(&mut self, _line: &str) -> Vec<String> {
+            Vec::new()
+        }
+    }
+
+    #[tokio::test]
+    async fn silent_device_reports_no_response_instead_of_unknown_firmware() {
+        let mut transport = MockTransport::new(SilentDevice);
+        let err = detect_firmware(&mut transport)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("无应答"), "err={err}");
+        assert!(err.contains("波特率"), "err={err}");
     }
 
     #[tokio::test]

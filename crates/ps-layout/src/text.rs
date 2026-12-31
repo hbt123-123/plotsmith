@@ -7,7 +7,7 @@
 //! | `rowHeight = (页高px - top - bottom) / lineNum` | `row_height = 内容区高 / rows`，`rows = floor(内容区高 / (10mm × line_height))`（至少 1 行） |
 //! | `scale = rowHeight / font.d * fontSize%` | `scale = row_height / font.font_size * font_size%` |
 //! | 字形变换 `c(max(0,-minX), baseline + ...)` | 笔位 `x = 内容区左 + 对齐偏移 + 行内偏移 + left_bearing` |
-//! | `advance = bbox宽 + max(0, minX) + 标点加宽` | `advance = bbox宽 + max(0, 本地minX)`，另加 `letter_spacing` |
+//! | `advance = bbox宽 + max(0, minX) + 标点加宽` | `advance = bbox宽 + max(0, 本地minX)`，另加字间距；字间距非负时至少保留 `AUTO_GLYPH_GAP_RATIO × 字高` 的安全间隙，避免相邻字形贴边重叠 |
 //! | 基线 `行顶 + rowHeight/4*3*baseLine`（baseLine=1） | `baseline = top + row*row_height + row_height*0.75` |
 //! | 换行：`x + advance > right` 且非「行尾禁则」标点（或前一字为禁则标点） | 同左 |
 //! | 空格/制表/缺字：`rowHeight * fontSize% * 0.3` | 同左 |
@@ -32,6 +32,29 @@ pub const BASELINE_RATIO: f64 = 0.75;
 
 /// 空格、制表符与缺字的前进宽度（相对行高 × 字号百分比）。
 pub const SPACE_RATIO: f64 = 0.3;
+
+/// 默认最小字形安全间隙（相对字高 `row_height × font_size%`）。
+///
+/// 字库字形通常按字身框紧排，`letter_spacing = 0` 时相邻轮廓会贴边甚至碰撞；
+/// 这里在字间距非负时自动保留约 13% 字高的安全边距（95% 字号下约 1.2mm），
+/// 用户显式设置更大的字间距时以用户值为准。
+pub const AUTO_GLYPH_GAP_RATIO: f64 = 0.13;
+
+/// 回退策略：控制当前字库缺字时是否允许从后续字库取字形。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FallbackPolicy {
+    /// 只使用主字库，缺字直接记入缺字清单。
+    None,
+    /// 非标点字符不回退；全角标点可从含同一码位的其它字库取字形。
+    PunctuationOnly,
+    /// 任意缺字都按字库顺序回退。
+    All,
+}
+
+/// 是否为需要优先保证的全角标点（按原码位查找，绝不以拉丁标点替代）。
+pub fn is_fullwidth_punctuation(c: char) -> bool {
+    "，。！？、；：（）《》〈〉“”‘’【】〔〕…—～·「」『』".contains(c)
+}
 
 /// 由模板与参数计算每页行数（至少 1 行）。
 pub fn rows_for_page(template: &PageTemplate, params: &TextParams) -> usize {
@@ -81,6 +104,16 @@ struct FontRef<'a> {
 /// - `fonts` 中第一个含某字符的字库负责该字符；若都不含，则按缺字处理（只前进、不落笔）。
 /// - 自动分页：每页 `rows_for_page` 行。
 pub fn layout_text_with(text: &str, params: &TextParams, fonts: &[&Gfont]) -> Result<Artwork> {
+    layout_text_with_policy(text, params, fonts, FallbackPolicy::All)
+}
+
+/// 与 [`layout_text_with`] 相同，但可指定缺字回退策略。
+pub fn layout_text_with_policy(
+    text: &str,
+    params: &TextParams,
+    fonts: &[&Gfont],
+    policy: FallbackPolicy,
+) -> Result<Artwork> {
     let template = &params.page;
     let content = template.content_size();
     if content.width <= 0.0 || content.height <= 0.0 {
@@ -119,8 +152,12 @@ pub fn layout_text_with(text: &str, params: &TextParams, fonts: &[&Gfont]) -> Re
         .collect();
 
     let space_advance = row_height * size_pct * SPACE_RATIO;
+    let em_advance = row_height * size_pct;
+    let min_glyph_gap = em_advance * AUTO_GLYPH_GAP_RATIO;
     let content_width = content.width;
 
+    let mut missing_glyphs: Vec<char> = Vec::new();
+    let mut fallback_glyphs: Vec<char> = Vec::new();
     let mut pages: Vec<Page> = Vec::new();
     let mut page_lines: Vec<Line> = Vec::new();
     let mut current = Line {
@@ -175,6 +212,17 @@ pub fn layout_text_with(text: &str, params: &TextParams, fonts: &[&Gfont]) -> Re
         let mut found: Option<(usize, usize, f64, f64)> = None; // (font_idx, glyph_idx, advance, left_bearing)
         if !is_space {
             for (fi, fr) in font_refs.iter().enumerate() {
+                if fi > 0 {
+                    // 主字库优先；按策略决定是否允许按同一码位回退到其它字库
+                    let allow = match policy {
+                        FallbackPolicy::All => true,
+                        FallbackPolicy::PunctuationOnly => is_fullwidth_punctuation(ch),
+                        FallbackPolicy::None => false,
+                    };
+                    if !allow {
+                        break;
+                    }
+                }
                 if !fr.usable {
                     continue;
                 }
@@ -186,16 +234,31 @@ pub fn layout_text_with(text: &str, params: &TextParams, fonts: &[&Gfont]) -> Re
                     if m.outlines_are_empty() {
                         continue;
                     }
+                    if fi > 0 && !fallback_glyphs.contains(&ch) {
+                        fallback_glyphs.push(ch);
+                    }
                     found = Some((fi, gi, m.advance, m.left_bearing));
                     break;
                 }
             }
+            if found.is_none() && !missing_glyphs.contains(&ch) {
+                missing_glyphs.push(ch);
+            }
         }
-        let advance = match &found {
-            Some((_, _, adv, _)) => *adv,
-            None => space_advance,
+        let (advance, trailing_gap) = match &found {
+            Some((_, _, advance, _)) => {
+                // 非负字间距至少保留按字高推导的安全间隙，避免字形贴边重叠
+                let gap = if spacing >= 0.0 {
+                    spacing.max(min_glyph_gap)
+                } else {
+                    spacing
+                };
+                (*advance, gap)
+            }
+            // 空格/制表/缺字沿用固定前进量 + 用户字间距（不额外加安全间隙）
+            None => (space_advance, spacing),
         };
-        let cell = advance + spacing;
+        let cell = advance + trailing_gap;
 
         // 换行判断：超出行宽且当前/前一个字不是行尾禁则标点
         let prev_is_tail = prev_char.is_some_and(is_tail_forbidden);
@@ -227,7 +290,8 @@ pub fn layout_text_with(text: &str, params: &TextParams, fonts: &[&Gfont]) -> Re
             });
         }
         x += cell;
-        current.width = x;
+        // 行宽不包含末字后的字间距/安全间隙，便于对齐时右边界精确贴齐内容区
+        current.width = x - trailing_gap;
         prev_char = Some(ch);
     }
 
@@ -246,7 +310,11 @@ pub fn layout_text_with(text: &str, params: &TextParams, fonts: &[&Gfont]) -> Re
         ));
     }
 
-    Ok(Artwork { pages })
+    Ok(Artwork {
+        pages,
+        missing_glyphs,
+        fallback_glyphs,
+    })
 }
 
 trait PlacedExt {
@@ -305,7 +373,7 @@ fn build_page(
 
 /// 用单一字库排版（`Text` 标签页路径）。
 pub fn layout_text(text: &str, params: &TextParams, font: &Gfont) -> Result<Artwork> {
-    layout_text_with(text, params, &[font])
+    layout_text_with_policy(text, params, &[font], FallbackPolicy::None)
 }
 
 #[cfg(test)]
@@ -402,22 +470,23 @@ mod tests {
     #[test]
     fn alignment_offsets_center_and_right() {
         let font = test_font();
-        // 内容区宽 100；"AC" 行宽 = 1.0+1.0 = 2.0（末字后的字间距为 0）
+        // 内容区宽 100；"AC" 字身高 10mm、字号100% → 自动安全间隙1.3mm
+        // A 前进1.0 + 间隙1.3 + C 前进1.0 → 行宽 3.3（不含末字后的间隙）
         let mut p = params(120.0, 110.0);
         p.align = Align::Center;
         let center = bboxes(&layout_text("AC", &p, &font).unwrap());
-        // offset = (100-2)/2 = 49 → A 起点应在 10 + 49 = 59
+        // offset = (100-3.3)/2 = 48.35 → A 起点应在 10 + 48.35 = 58.35
         assert!(
-            (center[0].0 - 59.0).abs() < 1e-9,
+            (center[0].0 - 58.35).abs() < 1e-9,
             "center min_x={}",
             center[0].0
         );
 
         p.align = Align::Right;
         let right = bboxes(&layout_text("AC", &p, &font).unwrap());
-        // offset = 100-2 = 98 → A 起点 108，C 起点 109，结束 110（= 左 10 + 内容宽 100）
+        // offset = 100-3.3 = 96.7 → A 起点 106.7，C 结束 110（= 左 10 + 内容宽 100）
         assert!(
-            (right[0].0 - 108.0).abs() < 1e-9,
+            (right[0].0 - 106.7).abs() < 1e-9,
             "right min_x={}",
             right[0].0
         );
@@ -445,36 +514,34 @@ mod tests {
     #[test]
     fn wraps_when_exceeding_content_width() {
         let font = test_font();
-        // 内容区宽 15mm；每字前进 1mm（字号 100%，行高 10mm → scale 0.1）→ 15 字一行
+        // 内容区宽 15mm；每字 前进1.0 + 安全间隙1.3 = 2.3mm → 每行 6 字
         let text: String = "A".repeat(16);
         let art = layout_text(&text, &params(35.0, 110.0), &font).unwrap();
         let b = bboxes(&art);
         assert_eq!(b.len(), 16);
-        // 前 15 个在第一行（基线 12.5），第 16 个换行（基线 22.5）
-        assert!((b[14].3 - 12.5).abs() < 1e-9);
-        assert!((b[15].1 - 21.5).abs() < 1e-9, "16th min_y={}", b[15].1);
-        assert!((b[15].0 - 10.0).abs() < 1e-9);
+        // 前 6 个在第一行（基线 12.5），第 7 个换行（基线 22.5），第 13 个到第三行
+        assert!((b[5].3 - 12.5).abs() < 1e-9);
+        assert!((b[6].1 - 21.5).abs() < 1e-9, "7th min_y={}", b[6].1);
+        assert!((b[6].0 - 10.0).abs() < 1e-9);
+        assert!((b[12].1 - 31.5).abs() < 1e-9, "13th min_y={}", b[12].1);
     }
 
     #[test]
     fn tail_forbidden_punctuation_stays_on_current_line() {
         let font = test_font();
-        // 内容区宽 15mm，每字 1mm。"AAAAAAAAAAAAAAAA←14 字满行" 后接 15 个 A 再跟 '，' 不允许落行首……
-        // 简化验证：15 个 A 占满第 1 行（x=15），再来一个 ASCII ','（缺字，按空格前进 3mm）：
-        // 因为 ',' 是行尾禁则标点 → 不换行，留在第一行。
-        let text = format!("{}{},", "A".repeat(15), "A");
-        let art = layout_text(&text, &params(35.0, 110.0), &font).unwrap();
+        // 内容区宽 15mm，每字 前进1.0 + 安全间隙1.3 = 2.3mm → 每行 6 字
+        // 6 个 A 后接 ','（缺字，按空格前进 3mm）：',' 是行尾禁则标点 → 不换行留在第一行
+        let art = layout_text("AAAAAA,", &params(35.0, 110.0), &font).unwrap();
         let b = bboxes(&art);
-        // 16 个 A：第 16 个换到第二行；随后 ',' 缺字不落笔 → 仍只有 16 笔
-        assert_eq!(b.len(), 16);
-        assert!((b[15].1 - 21.5).abs() < 1e-9);
+        assert_eq!(b.len(), 6);
+        assert!(b.iter().all(|r| (r.3 - 12.5).abs() < 1e-9));
 
-        // 单独的 ',' 紧随满行的 15 个 A：不换行（第一行 15 笔都在同一基线）
-        let text2 = format!("{},", "A".repeat(15));
-        let art2 = layout_text(&text2, &params(35.0, 110.0), &font).unwrap();
+        // 7 个 A：第 7 个换到第二行，逗号跟在第二行
+        let art2 = layout_text("AAAAAAA,", &params(35.0, 110.0), &font).unwrap();
         let b2 = bboxes(&art2);
-        assert_eq!(b2.len(), 15);
-        assert!(b2.iter().all(|r| (r.3 - 12.5).abs() < 1e-9));
+        assert_eq!(b2.len(), 7);
+        assert!((b2[5].3 - 12.5).abs() < 1e-9);
+        assert!((b2[6].1 - 21.5).abs() < 1e-9, "7th min_y={}", b2[6].1);
     }
 
     #[test]
@@ -507,13 +574,14 @@ mod tests {
     #[test]
     fn missing_glyph_and_space_only_advance() {
         let font = test_font();
-        // "A ZA"：空格与缺字 Z 各前进 0.3*10 = 3mm
+        // "A ZA"：A 前进1.0+安全间隙1.3=2.3；空格与缺字 Z 各前进 0.3*10 = 3mm
         let art = layout_text("A ZA", &params(120.0, 110.0), &font).unwrap();
         let b = bboxes(&art);
-        // 空格与缺字 Z 都不落笔：只应有 2 个笔画
+        // 空格与缺字 Z 都不落笔：只应有 2 个笔画，且缺字被记录
         assert_eq!(b.len(), 2);
-        assert!((b[0].0 - 10.0).abs() < 1e-9); // A: 10..11，然后空格 +3 → 14
-        assert!((b[1].0 - 17.0).abs() < 1e-9, "Z后A min_x={}", b[1].0); // 缺字 Z +3 → 17
+        assert!((b[0].0 - 10.0).abs() < 1e-9); // A: 10..11，然后间隙1.3+空格3+缺字3
+        assert!((b[1].0 - 18.3).abs() < 1e-9, "Z后A min_x={}", b[1].0);
+        assert_eq!(art.missing_glyphs, vec!['Z']);
     }
 
     #[test]
@@ -538,9 +606,60 @@ mod tests {
         let art = layout_text_with("AD", &params(120.0, 110.0), &[&f1, &f2]).unwrap();
         let b = bboxes(&art);
         assert_eq!(b.len(), 2);
-        // A 用 f1（10..11），D 用 f2（x0=0 → 本地 0..10，scale 0.1 → 起点 11*? ）：
-        // A 前进 1mm → D 笔位 11.0（left_bearing 0）→ x∈[11,12]
-        assert!((b[1].0 - 11.0).abs() < 1e-9, "D min_x={}", b[1].0);
+        // A 用 f1（10..11），前进1.0 + 安全间隙1.3 = 2.3 → D 起点 12.3
+        assert!((b[1].0 - 12.3).abs() < 1e-9, "D min_x={}", b[1].0);
+        // 回退字符被记录
+        assert_eq!(art.fallback_glyphs, vec!['D']);
+    }
+
+    #[test]
+    fn auto_gap_keeps_default_glyphs_separated() {
+        let font = test_font();
+        let art = layout_text("AB", &params(120.0, 110.0), &font).unwrap();
+        let b = bboxes(&art);
+        // A 右边界 11.0；B 左边界应为 10 + 1.0 + 1.3 = 12.3，间隙 1.3mm
+        assert!(b[1].0 - b[0].2 > 1.2, "gap={}", b[1].0 - b[0].2);
+        // 显式更大的字间距覆盖默认安全间隙
+        let mut p = params(120.0, 110.0);
+        p.letter_spacing = 2.0;
+        let b2 = bboxes(&layout_text("AB", &p, &font).unwrap());
+        assert!((b2[1].0 - b[0].2 - 2.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn punctuation_fallback_only_uses_same_codepoint() {
+        let f1 = test_font();
+        let mut f2_glyphs = test_font().glyphs;
+        f2_glyphs.push(Glyph::from_raw(
+            '，',
+            &[0.0f32, -10.0, 10.0, -10.0, 10.0, 0.0, 0.0, 0.0],
+            &[0, 1, 1, 1, 1],
+        ));
+        f2_glyphs.push(Glyph::from_raw(
+            ',',
+            &[0.0f32, -5.0, 5.0, -5.0, 5.0, 0.0, 0.0, 0.0],
+            &[0, 1, 1, 1, 1],
+        ));
+        let f2 = Gfont::from_glyphs("test", "测试", 100, f2_glyphs);
+        // 逗号全角码位可从 f2 回退；ASCII 逗号 f1 缺字不应被替换成拉丁字形
+        let art = layout_text_with_policy(
+            "A，",
+            &params(120.0, 110.0),
+            &[&f1, &f2],
+            FallbackPolicy::PunctuationOnly,
+        )
+        .unwrap();
+        assert!(art.missing_glyphs.is_empty());
+        assert_eq!(art.fallback_glyphs, vec!['，']);
+        // f1 缺 ASCII ',' 且策略 PunctuationOnly：不跨字库回退，记为缺字
+        let art2 = layout_text_with_policy(
+            "A,",
+            &params(120.0, 110.0),
+            &[&f1, &f2],
+            FallbackPolicy::PunctuationOnly,
+        )
+        .unwrap();
+        assert_eq!(art2.missing_glyphs, vec![',']);
     }
 
     #[test]

@@ -15,7 +15,10 @@ use ps_core::{
     SourceInput,
 };
 use ps_font::FontLibrary;
-use ps_gcode::{dialect_for, emit_program, plan, DialectConfig, PlanOptions, Toolpath};
+use ps_gcode::{
+    dialect_for, emit_program_with_pages, page_action_ranges, plan, DialectConfig, PlanOptions,
+    Toolpath,
+};
 use ps_layout::CopyTemplate;
 use ps_render::Viewport;
 
@@ -32,6 +35,8 @@ pub struct ProcessJob {
     pub kind: ProcessKind,
     pub fonts: Arc<FontLibrary>,
     pub font_name: Option<String>,
+    /// 字库回退开关（缺字时是否允许跨字库回退）。
+    pub font_fallback: bool,
     pub settings: AppSettings,
     pub profile: MachineProfile,
 }
@@ -47,12 +52,15 @@ impl ProcessJob {
                 };
                 let mut service = ps_layout::LayoutService::from_arc(self.fonts.clone());
                 service.font_name = self.font_name.clone();
+                service.fallback = self.font_fallback;
                 service.layout(input, params, &ctx)
             }
-            ProcessKind::Template(tpl) => {
-                let default_font = self.fonts.fonts.first();
-                ps_layout::layout_template(tpl, &self.fonts, default_font)
-            }
+            ProcessKind::Template(tpl) => ps_layout::layout_template_with(
+                tpl,
+                &self.fonts,
+                self.font_name.as_deref(),
+                self.font_fallback,
+            ),
         }
     }
 
@@ -69,7 +77,8 @@ impl ProcessJob {
             self.settings.end_gcode.clone(),
         );
         let mut dialect = dialect_for(config);
-        let gcode = emit_program(&toolpath, dialect.as_mut());
+        let ranges = page_action_ranges(artwork);
+        let gcode = emit_program_with_pages(&toolpath, dialect.as_mut(), &ranges);
         (toolpath, gcode)
     }
 }
@@ -90,6 +99,26 @@ pub fn render_export_png(
     let height = max_height.max(16);
     let viewport = Viewport::fit(page_size, width, height, 12.0);
     ps_render::render_artwork_png(artwork, &viewport).map_err(|e| e.to_string())
+}
+
+/// 按 `max_width × max_height` 自适应缩放指定页（0 起）为 PNG（留 12px 边距）。
+pub fn render_export_page_png(
+    artwork: &Artwork,
+    page_index: usize,
+    max_width: u32,
+    max_height: u32,
+) -> std::result::Result<Vec<u8>, String> {
+    let page = artwork.pages.get(page_index).ok_or_else(|| {
+        format!(
+            "页码超出范围：第 {} 页（共 {} 页）",
+            page_index + 1,
+            artwork.pages.len()
+        )
+    })?;
+    let width = max_width.max(16);
+    let height = max_height.max(16);
+    let viewport = Viewport::fit(page.size, width, height, 12.0);
+    ps_render::render_page_png(page, &viewport).map_err(|e| e.to_string())
 }
 
 /// 一次成功的 G-code 导出结果。
@@ -278,6 +307,18 @@ impl PreviewWorker {
         max_width: u32,
         max_height: u32,
     ) -> u64 {
+        self.submit_png_page(artwork, 0, out_path, max_width, max_height)
+    }
+
+    /// 后台把给定结果的指定页（0 起）渲染为 PNG 并写文件。返回本次导出的请求编号。
+    pub fn submit_png_page(
+        &mut self,
+        artwork: Arc<Artwork>,
+        page_index: usize,
+        out_path: PathBuf,
+        max_width: u32,
+        max_height: u32,
+    ) -> u64 {
         let generation = self.current_generation();
         let request = self.png_seq.fetch_add(1, Ordering::SeqCst) + 1;
         let seq = self.png_seq.clone();
@@ -289,7 +330,7 @@ impl PreviewWorker {
             if seq.load(Ordering::SeqCst) != request {
                 return;
             }
-            let png = match render_export_png(&artwork, max_width, max_height) {
+            let png = match render_export_page_png(&artwork, page_index, max_width, max_height) {
                 Ok(png) => png,
                 Err(e) => {
                     if seq.load(Ordering::SeqCst) == request {
@@ -377,6 +418,7 @@ mod tests {
             ),
             fonts: Arc::new(FontLibrary::new(vec![demo_font()])),
             font_name: None,
+            font_fallback: false,
             settings: AppSettings::default(),
             profile: MachineProfile::default(),
         }
@@ -488,6 +530,44 @@ mod tests {
             _ => unreachable!(),
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn template_job_inherits_global_font_when_item_font_is_null() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let mut worker = PreviewWorker::new(rt.handle().clone());
+        let tpl = ps_layout::CopyTemplate {
+            items: vec![ps_layout::TextItem {
+                x: 10.0,
+                y: 20.0,
+                w: 80.0,
+                h: 30.0,
+                text: "中文".into(),
+                font: None,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let mut job = job("中文");
+        job.kind = ProcessKind::Template(tpl);
+        job.font_name = Some("演示".into());
+        let gen = worker.submit_preview(job);
+        let mut pending = Vec::new();
+        let outcome = wait_for(
+            &mut worker,
+            &mut pending,
+            |o| matches!(o, WorkerOutcome::Preview { generation, .. } if *generation == gen),
+        );
+        match outcome {
+            WorkerOutcome::Preview {
+                result: Ok(art), ..
+            } => assert_eq!(
+                art.stroke_count(),
+                2,
+                "font=null 应继承全局字库而不是 0 笔画"
+            ),
+            _ => unreachable!(),
+        }
     }
 
     #[test]

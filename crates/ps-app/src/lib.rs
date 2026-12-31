@@ -29,7 +29,8 @@ pub use project::{
 };
 pub use sim::{SimKind, SimSegment, Simulation};
 pub use worker::{
-    render_export_png, GcodeExport, PreviewWorker, ProcessJob, ProcessKind, WorkerOutcome,
+    render_export_page_png, render_export_png, GcodeExport, PreviewWorker, ProcessJob, ProcessKind,
+    WorkerOutcome,
 };
 
 // 供界面层使用的公开数据类型（界面层无需直接依赖这些底层 crate）。
@@ -44,7 +45,7 @@ use ps_core::{
     TextParams,
 };
 pub use ps_font::FontLibrary;
-use ps_gcode::{dialect_for, emit_program, plan, DialectConfig, PlanOptions};
+use ps_gcode::{dialect_for, plan, DialectConfig, PlanOptions};
 use ps_machine::event::EventSink;
 use ps_machine::transport::Transport;
 
@@ -88,6 +89,12 @@ pub fn scan_font_dir(dir: &Path) -> Result<FontLibrary> {
     Ok(library)
 }
 
+/// 同 [`scan_font_dir`]，同时返回被跳过/解析失败的字库提示（如 0 字形字库）。
+pub fn scan_font_dir_reporting(dir: &Path) -> Result<(FontLibrary, Vec<String>)> {
+    let (library, report) = FontLibrary::scan_dir_reporting(dir)?;
+    Ok((library, report.into_iter().map(|(_, msg)| msg).collect()))
+}
+
 /// 会话状态。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SessionState {
@@ -106,6 +113,8 @@ pub struct AppService {
     pub fonts: Arc<FontLibrary>,
     /// `Text` 模式优先使用的字库名（`None` 用字库列表第一个）。
     pub font_name: Option<String>,
+    /// 字库回退开关（由界面/项目同步；缺字时决定是否跨字库回退）。
+    pub font_fallback: bool,
     pub state: SessionState,
     /// 最近一次排版结果。
     pub artwork: Option<Artwork>,
@@ -131,6 +140,7 @@ impl AppService {
             workspace: Workspace::default(),
             fonts: Arc::new(FontLibrary::default()),
             font_name: None,
+            font_fallback: false,
             state: SessionState::Idle,
             artwork: None,
             toolpath: None,
@@ -171,6 +181,7 @@ impl AppService {
             kind: ProcessKind::Layout(params, input),
             fonts: self.fonts.clone(),
             font_name: self.font_name.clone(),
+            font_fallback: self.font_fallback,
             settings: self.workspace.settings.clone(),
             profile: self.workspace.profile.clone(),
         }
@@ -182,6 +193,7 @@ impl AppService {
             kind: ProcessKind::Template(tpl),
             fonts: self.fonts.clone(),
             font_name: self.font_name.clone(),
+            font_fallback: self.font_fallback,
             settings: self.workspace.settings.clone(),
             profile: self.workspace.profile.clone(),
         }
@@ -261,7 +273,8 @@ impl AppService {
     pub fn export_artwork_gcode(&self, artwork: &Artwork) -> String {
         let toolpath = self.plan_artwork(artwork);
         let mut dialect = dialect_for(self.workspace.dialect_config());
-        emit_program(&toolpath, dialect.as_mut())
+        let ranges = ps_gcode::page_action_ranges(artwork);
+        ps_gcode::emit_program_with_pages(&toolpath, dialect.as_mut(), &ranges)
     }
 
     /// 完整管线：输入 → 排版 → 动作序列 → G-code 文本；结果记录在会话中。
@@ -269,7 +282,8 @@ impl AppService {
         let artwork = self.process(input, params)?;
         let toolpath = self.plan_artwork(&artwork);
         let mut dialect = dialect_for(self.workspace.dialect_config());
-        let text = emit_program(&toolpath, dialect.as_mut());
+        let ranges = ps_gcode::page_action_ranges(&artwork);
+        let text = ps_gcode::emit_program_with_pages(&toolpath, dialect.as_mut(), &ranges);
         self.toolpath = Some(toolpath);
         self.last_gcode = Some(text.clone());
         Ok(text)
@@ -283,6 +297,18 @@ impl AppService {
         max_height: u32,
     ) -> Result<Vec<u8>> {
         render_export_png(artwork, max_width, max_height).map_err(Error::InvalidData)
+    }
+
+    /// 把指定页（0 起）渲染为 PNG 字节。
+    pub fn render_page_png(
+        &self,
+        artwork: &Artwork,
+        page_index: usize,
+        max_width: u32,
+        max_height: u32,
+    ) -> Result<Vec<u8>> {
+        render_export_page_png(artwork, page_index, max_width, max_height)
+            .map_err(Error::InvalidData)
     }
 
     // ---------------------------------------------------------------------------------

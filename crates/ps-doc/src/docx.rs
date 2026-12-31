@@ -60,19 +60,76 @@ pub struct DocTable {
 impl DocTable {
     /// 转为文本网格，展开 `gridSpan`（跨列补空串）。
     pub fn to_text_grid(&self, red_only: bool) -> Vec<Vec<String>> {
-        self.rows
-            .iter()
-            .map(|row| {
-                let mut cells = Vec::new();
-                for cell in row {
-                    cells.push(cell.text(red_only));
-                    for _ in 1..cell.grid_span.max(1) {
-                        cells.push(String::new());
+        self.to_layout_grid(red_only).0
+    }
+
+    /// 转为文本网格并返回合并区域 `(r0, c0, r1, c1)`（0 起、闭区间）。
+    ///
+    /// - `gridSpan > 1` 记横向合并；
+    /// - `vMerge=restart` 与后续同列的 `vMerge=continue` 合并为纵向区域。
+    pub fn to_layout_grid(&self, red_only: bool) -> (Vec<Vec<String>>, Vec<crate::MergeRange>) {
+        #[derive(Clone, Copy)]
+        struct CellMeta {
+            c0: usize,
+            span: usize,
+            v_merge: VMerge,
+        }
+        let mut rows: Vec<Vec<String>> = Vec::with_capacity(self.rows.len());
+        let mut meta_rows: Vec<Vec<CellMeta>> = Vec::with_capacity(self.rows.len());
+        for row in &self.rows {
+            let mut cells = Vec::new();
+            let mut meta = Vec::new();
+            let mut col = 0usize;
+            for cell in row {
+                let span = cell.grid_span.max(1) as usize;
+                meta.push(CellMeta {
+                    c0: col,
+                    span,
+                    v_merge: cell.v_merge,
+                });
+                cells.push(cell.text(red_only));
+                for _ in 1..span {
+                    cells.push(String::new());
+                }
+                col += span;
+            }
+            rows.push(cells);
+            meta_rows.push(meta);
+        }
+        let cols = rows.iter().map(Vec::len).max().unwrap_or(0);
+        for row in &mut rows {
+            while row.len() < cols {
+                row.push(String::new());
+            }
+        }
+        let mut merges = Vec::new();
+        for (r, meta_row) in meta_rows.iter().enumerate() {
+            for info in meta_row {
+                if info.v_merge == VMerge::Restart {
+                    let mut r1 = r;
+                    let mut rr = r + 1;
+                    while rr < meta_rows.len() {
+                        let continues = meta_rows[rr]
+                            .iter()
+                            .any(|m| m.c0 == info.c0 && m.v_merge == VMerge::Continue);
+                        if continues {
+                            r1 = rr;
+                            rr += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    if r1 > r {
+                        merges.push((r, info.c0, r1, info.c0 + info.span - 1));
+                        continue;
                     }
                 }
-                cells
-            })
-            .collect()
+                if info.span > 1 && info.v_merge != VMerge::Continue {
+                    merges.push((r, info.c0, r, info.c0 + info.span - 1));
+                }
+            }
+        }
+        (rows, merges)
     }
 }
 
@@ -219,6 +276,35 @@ mod tests {
         let doc = extract_docx(&buf.into_inner()).unwrap();
         assert!(!doc.paragraphs[0].red, "C00000 不应判为红字");
         assert!(doc.paragraphs[1].red, "小写 ff0000 应判为红字");
+    }
+
+    #[test]
+    fn layout_grid_reports_gridspan_and_vmerge() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+<w:body><w:tbl>
+<w:tr>
+<w:tc><w:tcPr><w:vMerge w:val="restart"/><w:gridSpan w:val="2"/></w:tcPr><w:p><w:r><w:rPr><w:color w:val="FF0000"/></w:rPr><w:t>合并</w:t></w:r></w:p></w:tc>
+<w:tc><w:p><w:r><w:rPr><w:color w:val="FF0000"/></w:rPr><w:t>右</w:t></w:r></w:p></w:tc>
+</w:tr>
+<w:tr>
+<w:tc><w:tcPr><w:vMerge/><w:gridSpan w:val="2"/></w:tcPr><w:p/></w:tc>
+<w:tc><w:p><w:r><w:rPr><w:color w:val="FF0000"/></w:rPr><w:t>底</w:t></w:r></w:p></w:tc>
+</w:tr>
+</w:tbl></w:body></w:document>"#;
+        let mut buf = std::io::Cursor::new(Vec::new());
+        {
+            let mut w = zip::ZipWriter::new(&mut buf);
+            let opts: zip::write::FileOptions<'_, ()> = zip::write::FileOptions::default();
+            w.start_file("word/document.xml", opts).unwrap();
+            std::io::Write::write_all(&mut w, xml.as_bytes()).unwrap();
+            w.finish().unwrap();
+        }
+        let doc = extract_docx(&buf.into_inner()).unwrap();
+        let (grid, merges) = doc.tables[0].to_layout_grid(true);
+        assert_eq!(grid[0], vec!["合并", "", "右"]);
+        assert_eq!(grid[1], vec!["", "", "底"]);
+        assert!(merges.contains(&(0, 0, 1, 1)), "merges={merges:?}");
     }
 
     #[test]

@@ -12,6 +12,7 @@
 - **字库不随软件分发**，请从合法授权来源获取 `gcodeFonts` 目录（含若干 `.gfont` 文件）。
 - 首次启动若未找到字库，会弹出**「字库目录引导」**窗口：点击「选择 gcodeFonts 目录…」选中目录即可立即加载并记住路径（下次启动自动使用）；也可「稍后再说」，之后在「排版」页的「字库」卡片或「设置」页点击「字库目录…」重新选择。
 - 未加载字库时，排版页与设置页会显示提示与快捷按钮；矢量（SVG/DXF）与图像路径不依赖字库。
+- 扫描时自动过滤 0 字形字库并给出“xxx：0 字形，已跳过”提示，避免误选后整页空白。
 
 字库目录查找顺序（GUI 与 CLI 一致）：
 
@@ -38,6 +39,11 @@ cargo build --release --workspace --all-features
 ```
 
 从发布页下载的便携包解压后直接运行 `plotsmith-gui.exe` / `plotsmith-gui` 即可，无需安装。
+
+**系统要求**：桌面端优先使用 OpenGL 2.0+ 渲染，失败时自动尝试 wgpu（Direct3D）备用后端；窗口启动时默认最大化，
+会按显示器工作区自动收缩。远程桌面 / 虚拟机仅有 OpenGL 1.1 时，可安装 Mesa3D llvmpipe 软件渲染
+（把 `opengl32.dll`、`libgallium_wgl.dll`、`dxil.dll` 放到程序目录并设置环境变量 `GALLIUM_DRIVER=llvmpipe`），
+或改用命令行 `plotsmith` 完成排版、预览、导出与仿真。
 
 ## 2. 界面速览
 
@@ -73,20 +79,52 @@ cargo build --release --workspace --all-features
 | 字库 | 文本 + 指定字库 | 强制使用指定字库排版，不依赖默认字库 |
 | 誊写模板 | 多文本框 + 缩进 | 按模板 JSON 中的文本框逐块排版 |
 | 格子 | 文本 | 按行列格子每格一字排版（适合稿纸/练字） |
-| 表格 | DOCX / XLSX / TSV | 仅抽取红字（`FF0000` / 纯红）内容排成表格，支持合并单元格 |
+| 表格 | DOCX / XLSX / TSV | 仅抽取红字（`FF0000` / 纯红）内容排成表格，支持合并单元格、单元格内边距与 DOCX 正文红字段落（排在表格前） |
 | 波浪图 / 单线字 / 边缘图 / 实心图 | 图像文件 | 图像四种矢量化模式（波浪线、骨架单线、边缘轮廓、扫描线填充），可调尺寸/简化参数 |
 | SVG 矢量 | `.svg` | 矢量路径导入（曲线展平、96 dpi→mm），自动等比适配页面 |
 | CAD 图纸 | `.dxf` | ASCII DXF（LINE / LWPOLYLINE / POLYLINE / CIRCLE / ARC / ELLIPSE / SPLINE / INSERT，单位 mm） |
 
 > PDF 导入暂未支持：请先把 PDF 页导出为图片，再走「边缘图 / 单线字」流程。
 
-### 4.2 加载输入
+### 4.2 誊写模板 JSON（`--template` / `.psm` 内 `template`）
+
+模板为一个 JSON 对象，字段（缺省值见括号）：
+
+```json
+{
+  "page": { "width": 209.0, "height": 296.0, "left": 31.8, "right": 31.8, "top": 25.4, "bottom": 25.4, "rotation": 0.0 },
+  "vertical": true,
+  "imageAlpha": 1.0,
+  "background": null,
+  "items": [
+    {
+      "x": 10.0, "y": 20.0, "w": 120.0, "h": 40.0,
+      "text": "永和九年，岁在癸丑",
+      "textSize": 95.0, "lineHeight": 1.0, "charSpace": 0.0,
+      "lineAlign": "left",
+      "indent": { "speType": 0, "speValue": 0.0, "leftValue": 0.0, "rightValue": 0.0 },
+      "font": null
+    }
+  ]
+}
+```
+
+- `items[]` 必填且需有 `text`；`x/y/w/h` 单位为 mm。
+- `indent.speType`：`0` 无缩进、`1` 首行缩进、`2` 悬挂缩进；`speValue`/`leftValue`/`rightValue` 单位为 mm。
+- `font`：`null` 或缺省表示**继承全局字库**（项目保存的 `selected_font` / GUI 字库下拉）；也可填写字库显示名或文件名。
+  GUI「誊写模板」的每个文本框都有字体下拉，可选“继承全局（xxx）”或单独指定；文本框左右默认保留 0.5mm 安全内边距，避免 x=0 时贴页边被裁切。
+
+### 4.3 加载输入
 
 - 图像 / 矢量 / 文档内容类型：在「输入与参数」卡片中填写路径后点击「加载」，或**直接把文件拖进窗口**；加载后自动刷新预览并回到排版页。
 - 文本类内容类型：直接在「输入与参数」卡片的多行文本框中输入或粘贴。
 - 调整参数与「页面设置」后点击 **「应用并预览」**（或预览页「刷新预览」）重新生成；右侧缩略预览会同步更新。
 
 「页面设置」卡片可切换 A4/A5/16开/32开或直接输入页面宽高与四边边距（单位 mm）。
+
+**字间距与安全边距**：字间距为非负数时，排版引擎至少保留约 13% 字高的安全边距（95% 字号下约 1.2mm），因此默认字间距 `0` 也能得到清晰不粘连的字形；显式设置更大的字间距时按设置值生效。
+
+**缺字处理**：排版阶段会收集缺失字形并在缩略预览下方以红色提示「缺字 N 个：…」；文字类排版可勾选「字库回退」自动从其他已加载字库逐字补全。命令行在 stderr 打印缺字清单并以退出码 `3` 结束（`--allow-missing` 仅告警）；回退使用的字符也会列出。全角标点始终按相同码位查找，不会用拉丁标点替代。
 
 ## 5. 作业预检
 
@@ -116,9 +154,9 @@ cargo build --release --workspace --all-features
 | 「工作区」 | 显示绿色工作区域矩形；越界笔画标红 |
 | 鼠标悬停笔画 | 青色高亮，状态栏显示「悬停 第 N 笔画：点数 · 长度 mm」 |
 | 左键点击笔画 | 黄色高亮并选中；点击空白处取消选中 |
-| 空格键轻按（焦点不在输入框且未用于平移） | 切换模拟回放的播放/暂停 |
+| Enter 键轻按（焦点不在输入框） | 切换模拟回放的播放/暂停 |
 
-多页作业用工具条的「◀ 上一页 / 下一页 ▶」翻页。画布角标显示页面尺寸、总笔画数与当前缩放百分比；大文档（笔画 > 20,000）会按视口裁剪单帧提交并在角标提示，缩小时对过密笔画自动抽稀。
+多页作业用工具条的「◀ 上一页 / 下一页 ▶」翻页。画布角标显示页面尺寸、总笔画数与当前缩放百分比（`1:1 = 100%`）；大文档（笔画 > 20,000）会按视口裁剪单帧提交并在角标提示，缩小时对过密笔画自动抽稀。
 
 ## 7. 作业模拟回放
 
@@ -138,9 +176,9 @@ cargo build --release --workspace --all-features
 
 ### 8.1 导出 G-code / PNG
 
-1. 输出路径跟随导出入口：G-code 路径在「机器 / 发送」页「导出 G-code」卡片，PNG 路径在「预览画布」页「导出 PNG」卡片（默认 `output.gcode` / `preview.png`，相对当前工作目录）。
-2. 点击「导出 G-code」：后台排版、规划路径并按当前固件方言生成程序并写入文件，状态栏显示行数与字节数。
-3. 点击「导出 PNG」：后台按页面渲染位图（不依赖画布缩放）。
+1. 输出路径跟随导出入口：G-code 路径在「机器 / 发送」页「导出 G-code」卡片，PNG 路径在「预览画布」页「导出 PNG」卡片（默认 `output.gcode` / `preview.png`）。相对路径解析为绝对路径：已保存项目落到 `.psm` 同级目录，未保存项目落到「文档/PlotSmith/项目名/」；卡片下方实时显示“将保存到”完整路径。
+2. 点击「导出 G-code」：后台排版、规划路径并按当前固件方言生成程序并写入文件，状态栏显示绝对路径、行数与字节数；多页作业在页间插入 `; ---- PAGE n/N ---- 请暂停/换纸后继续` 注释并在换页前抬笔，相同进给的连续走线省略重复 `F` 值。
+3. 点击「导出 PNG」：后台渲染当前预览页位图（不依赖画布缩放，多页时可先翻页再导出）。若目标文件已存在会先弹出「覆盖已有文件？」确认框，取消则不改动原文件。
 
 ### 8.2 下发到设备
 
@@ -151,7 +189,7 @@ cargo build --release --workspace --all-features
 
 ## 9. 项目文件与自动保存
 
-- 项目文件扩展名 `.psm`（zip 容器：`project.json` + 按 SHA-256 校验的内嵌文件资产），保存当前内容类型、十种内容类型的全部参数、选中的字库/回退开关、固件与机器档案（含安全限位）、输出设置等。
+- 项目文件扩展名 `.psm`（zip 容器：`project.json` + 按 SHA-256 校验的内嵌文件资产），保存当前内容类型、十一种内容类型的全部参数（含表格与誊写模板字体字段）、选中的字库/回退开关、固件与机器档案（含安全限位）、输出设置等。
 - **新建 / 打开… / 保存 / 另存为… / 最近打开**：顶栏按钮或快捷键（打开/新建项目后回到排版页）；文件对话框为系统原生对话框。最近打开最多 10 条，失效路径自动剔除。
 - 标题栏与顶栏项目名后的 `*` 表示有未保存修改。有修改时执行新建、打开或关闭窗口，会弹出「保存 / 不保存 / 取消」三选一。
 - **自动保存**：有未保存修改时，停止操作 ≥5 秒（静默）或距上次写入 ≥60 秒时写入 `<数据目录>/autosave.psm`；正常退出会清除自动保存。
@@ -165,7 +203,7 @@ cargo build --release --workspace --all-features
 | `Ctrl+O` | 打开项目 |
 | `Ctrl+S` | 保存项目 |
 | `Ctrl+Shift+S` | 项目另存为 |
-| `Space`（画布区域，焦点不在输入框） | 播放 / 暂停模拟回放 |
+| `Enter`（画布区域，焦点不在输入框） | 播放 / 暂停模拟回放 |
 | `Space` + 左键拖拽 | 平移画布 |
 | 鼠标滚轮 | 缩放画布 |
 | 鼠标中键拖拽 | 平移画布 |
@@ -173,20 +211,25 @@ cargo build --release --workspace --all-features
 ## 11. 命令行（plotsmith）速查
 
 ```bash
-plotsmith fonts  <dir>                                   # 列出并加载字库
+plotsmith fonts  <dir>                                   # 列出并加载字库（空目录/无 .gfont 返回非零）
 plotsmith gcode  "文字" --font 宋 --font-dir gcodeFonts -o out.gcode
 plotsmith render "文字" --font 宋 -o preview.png
+plotsmith render long.txt -o out.png --page 2            # 只导出第 2 页
+plotsmith render long.txt -o out.png --all-pages         # 逐页导出 out_p1.png/out_p2.png…
 plotsmith sim    out.gcode                               # 协议仿真器验证
 plotsmith send   out.gcode --port /dev/ttyUSB0 --baud 115200 --firmware grbl  # 真实串口下发（ps-cli 启用 serial）
 plotsmith update [--check]                               # 检查 / 安装新版本
 plotsmith selfcheck --font-dir gcodeFonts                # 20 项功能自检
 ```
 
-未指定 `--font-dir` 时依次探测 `PLOTSMITH_FONT_DIR`、`gcodeFonts`、`runtime/gcodeFonts` 等位置。
+- 未指定 `--font-dir` 时依次探测 `PLOTSMITH_FONT_DIR`、`gcodeFonts`、`runtime/gcodeFonts` 等位置。
+- 参数校验：未知参数、负边距、空文本/空模板、无字库等均给出中文错误并以退出码 `2` 失败；`fonts` 指向空目录同样返回非零。
+- 缺字：stderr 输出缺字清单并以退出码 `3` 结束（加 `--allow-missing` 可仅告警继续）；`--font-text` 回退时优先使用 `--font` 指定的主字库，全角标点只按相同码位回退。
+- 默认图像参数：波浪图每毫米 0.5 行、实心图每毫米 0.5 行（可用 `--lines-per-mm` 调整）。
 
 ## 12. 自动更新
 
-- 桌面端在「设置」页点击「检查更新」：显示当前版本、更新源与最新版本说明；发现新版本后点「下载并安装」，完成后点「立即重启」。
+- 桌面端在「设置」页点击「检查更新」：结果在卡片内联显示（不弹模态窗口、不阻塞主界面），最长等待 10 秒；无法连接时提示“无法连接更新服务器（可能受网络或代理限制），当前版本 xxx 可继续使用”。发现新版本后可点「下载并安装」，完成后点「立即重启」。
 - 命令行：`plotsmith update` 检查并安装；`plotsmith update --check` 只检查不安装。
 - 更新源是 GitHub Release 资产中的 `update.json`，默认地址为
   `https://github.com/hbt123-123/plotsmith/releases/latest/download/update.json`；可用

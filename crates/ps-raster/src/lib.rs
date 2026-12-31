@@ -70,7 +70,14 @@ pub fn vectorize_px(bmp: &Bitmap, mode: &ImageMode) -> Vec<Polyline> {
                         closed: false,
                     }
                 })
-                .filter(|l| l.points.len() >= 2)
+                .filter(|l| {
+                    if l.points.len() < 2 {
+                        return false;
+                    }
+                    // 剔除骨架端点处的单像素毛刺（长度不足 1.5px），减少无效落笔与空移
+                    let len: f64 = l.points.windows(2).map(|w| w[0].distance(w[1])).sum();
+                    len >= 1.5
+                })
                 .collect()
         }
         ImageMode::Squiggle(p) => squiggle::squiggle(bmp, p),
@@ -189,7 +196,8 @@ mod tests {
         let art = vectorize(&bytes, &params(ImageMode::Lines(LinesParams::default()))).unwrap();
         let strokes = &art.pages[0].strokes;
         assert!(strokes.iter().any(|s| s.closed), "应包含轮廓");
-        assert!(strokes.len() > 5, "应包含扫描线");
+        // 默认 0.5 行/mm（步长 8px）：30px 方块约有 3 条扫描线 + 1 条轮廓
+        assert!(strokes.len() >= 4, "应包含扫描线: {}", strokes.len());
     }
 
     #[test]

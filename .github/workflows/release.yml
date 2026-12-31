@@ -97,7 +97,7 @@ jobs:
           Copy-Item target/release/plotsmith.exe dist/
           Copy-Item target/release/plotsmith-gui.exe dist/
           Copy-Item README.md, LICENSE dist/
-          Copy-Item docs/user-guide.md, docs/release.md dist/docs/
+          Copy-Item docs/*.md dist/docs/
           Compress-Archive -Path dist/* -DestinationPath "plotsmith-windows-x64.zip"
 
       - uses: actions/upload-artifact@v4

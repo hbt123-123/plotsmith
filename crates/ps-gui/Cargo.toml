@@ -20,6 +20,6 @@ ps-core.workspace = true
 ps-app.workspace = true
 ps-update.workspace = true
 tokio.workspace = true
-eframe = "0.31"
+eframe = { version = "0.31", features = ["wgpu"] }
 egui = "0.31"
 rfd = "0.15"

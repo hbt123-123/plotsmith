@@ -67,6 +67,28 @@ impl Sheet {
         }
         grid
     }
+
+    /// 文本网格 + 合并区域（已裁剪到实际网格范围，越界区域忽略）。
+    pub fn to_layout_grid(&self, red_only: bool) -> (Vec<Vec<String>>, Vec<crate::MergeRange>) {
+        let grid = self.to_text_grid(red_only);
+        let rows = grid.len();
+        let cols = grid.iter().map(Vec::len).max().unwrap_or(0);
+        if rows == 0 || cols == 0 {
+            return (grid, Vec::new());
+        }
+        let mut merges = Vec::new();
+        for &(r0, c0, r1, c1) in &self.merges {
+            if r0 >= rows || c0 >= cols {
+                continue;
+            }
+            let r1 = r1.min(rows - 1);
+            let c1 = c1.min(cols - 1);
+            if r1 > r0 || c1 > c0 {
+                merges.push((r0, c0, r1, c1));
+            }
+        }
+        (grid, merges)
+    }
 }
 
 /// 读取 `.xlsx`，抽取所有工作表。
@@ -463,6 +485,33 @@ mod tests {
         assert_eq!(red[1], vec!["12.5"]);
         let full = doc.first_sheet_grid(false).unwrap();
         assert_eq!(full[0], vec!["红字", "黑字"]);
+    }
+
+    #[test]
+    fn layout_grid_exposes_merged_range() {
+        let workbook = r#"<?xml version="1.0"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="表1" sheetId="1" r:id="rId1"/></sheets></workbook>"#;
+        let rels = r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Target="worksheets/sheet1.xml"/></Relationships>"#;
+        let styles = r#"<?xml version="1.0"?><styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><fonts count="1"><font><color rgb="FFFF0000"/></font></fonts><cellXfs count="1"><xf fontId="0" numFmtId="0"/></cellXfs></styleSheet>"#;
+        let sheet = r#"<?xml version="1.0"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" s="0" t="inlineStr"><is><t>甲</t></is></c><c r="B1" s="0" t="inlineStr"><is><t>乙</t></is></c></row><row r="2"><c r="B2" s="0" t="inlineStr"><is><t>合并</t></is></c></row><row r="3"><c r="A3" s="0" t="inlineStr"><is><t>丙</t></is></c><c r="C3" s="0" t="inlineStr"><is><t>丁</t></is></c></row></sheetData><mergeCells count="1"><mergeCell ref="B2:C2"/></mergeCells></worksheet>"#;
+        let mut buf = std::io::Cursor::new(Vec::new());
+        {
+            let mut w = zip::ZipWriter::new(&mut buf);
+            let opts: zip::write::FileOptions<'_, ()> = zip::write::FileOptions::default();
+            for (name, content) in [
+                ("xl/workbook.xml", workbook),
+                ("xl/_rels/workbook.xml.rels", rels),
+                ("xl/styles.xml", styles),
+                ("xl/worksheets/sheet1.xml", sheet),
+            ] {
+                w.start_file(name, opts).unwrap();
+                std::io::Write::write_all(&mut w, content.as_bytes()).unwrap();
+            }
+            w.finish().unwrap();
+        }
+        let doc = extract_xlsx(&buf.into_inner()).unwrap();
+        let (grid, merges) = doc.sheets[0].to_layout_grid(true);
+        assert_eq!(grid[1], vec!["", "合并"]);
+        assert_eq!(merges, vec![(1, 1, 1, 2)]);
     }
 
     #[test]

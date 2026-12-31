@@ -9,7 +9,7 @@ use ps_core::{Align, Artwork, Error, Page, PageTemplate, Point, Result, Size, St
 use ps_font::{FontLibrary, Gfont};
 use serde::{Deserialize, Serialize};
 
-use crate::text::layout_text;
+use crate::text::{layout_text_with_policy, FallbackPolicy};
 
 /// 缩进类型（0 无 / 1 首行缩进 / 2 悬挂）。
 ///
@@ -137,10 +137,41 @@ impl Default for CopyTemplate {
     }
 }
 
+/// 模板文本相对文本框左/右边界的默认安全内边距（mm），避免贴页边字形被裁切。
+pub const TEMPLATE_EDGE_INSET: f64 = 0.5;
+
 impl CopyTemplate {
+    /// 读取并校验模板 JSON：要求顶层为对象且包含 `items` 数组，每个条目需有 `text` 字段。
     pub fn load(path: &Path) -> Result<Self> {
         let bytes = std::fs::read(path)?;
-        serde_json::from_slice(&bytes).map_err(|e| Error::Storage(format!("模板解析失败: {e}")))
+        let value: serde_json::Value = serde_json::from_slice(&bytes)
+            .map_err(|e| Error::Storage(format!("模板解析失败: {e}")))?;
+        let Some(obj) = value.as_object() else {
+            return Err(Error::Storage("模板解析失败：顶层必须是 JSON 对象".into()));
+        };
+        let Some(items) = obj.get("items") else {
+            return Err(Error::Storage(
+                "模板解析失败：缺少 items 字段（文本框数组）".into(),
+            ));
+        };
+        let Some(items) = items.as_array() else {
+            return Err(Error::Storage(
+                "模板解析失败：fields.items 必须是数组".into(),
+            ));
+        };
+        for (i, item) in items.iter().enumerate() {
+            let Some(item_obj) = item.as_object() else {
+                return Err(Error::Storage(format!(
+                    "模板解析失败：items[{i}] 必须是对象"
+                )));
+            };
+            if !item_obj.get("text").is_some_and(|v| v.is_string()) {
+                return Err(Error::Storage(format!(
+                    "模板解析失败：items[{i}] 缺少 text 字符串字段"
+                )));
+            }
+        }
+        serde_json::from_value(value).map_err(|e| Error::Storage(format!("模板解析失败: {e}")))
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {
@@ -160,29 +191,107 @@ impl CopyTemplate {
 }
 
 /// 模板排版：每个文本框取其矩形内第一页（超出部分裁剪）。
+///
+/// `default_font` 为 `font: null`（继承全局）文本框的默认字库；缺字仅记录在
+/// [`Artwork::missing_glyphs`] 中，不静默吞掉。
 pub fn layout_template(
     tpl: &CopyTemplate,
     fonts: &FontLibrary,
     default_font: Option<&Gfont>,
 ) -> Result<Artwork> {
+    layout_template_inner(tpl, fonts, default_font, false)
+}
+
+/// 模板排版（按全局字库键与回退开关解析字体）。
+///
+/// - 文本框 `font` 为空 / null 时继承 `default_font_name` 指定的全局字库；
+/// - `fallback = true` 时缺字按字库顺序回退，否则仅全角标点允许同码位回退。
+pub fn layout_template_with(
+    tpl: &CopyTemplate,
+    fonts: &FontLibrary,
+    default_font_name: Option<&str>,
+    fallback: bool,
+) -> Result<Artwork> {
+    let default_font = default_font_name.and_then(|key| find_font(fonts, key));
+    let default_font = default_font.or_else(|| {
+        // 未指定全局字库：按模板文本覆盖率挑选最合适的字库，避免落到只有 4 字的小字库
+        let mut chars: Vec<char> = Vec::new();
+        for item in &tpl.items {
+            for c in item.text.chars() {
+                if !c.is_whitespace() && !chars.contains(&c) {
+                    chars.push(c);
+                }
+            }
+        }
+        fonts
+            .fonts
+            .iter()
+            .filter(|f| f.font_size > 0)
+            .max_by_key(|f| {
+                chars
+                    .iter()
+                    .filter(|&&c| f.glyph_index(c).is_some())
+                    .count()
+            })
+            .filter(|f| f.glyph_count() > 0)
+    });
+    layout_template_inner(tpl, fonts, default_font, fallback)
+}
+
+fn find_font<'a>(fonts: &'a FontLibrary, key: &str) -> Option<&'a Gfont> {
+    fonts
+        .find(key)
+        .or_else(|| fonts.find_by_file_name(key))
+        .or_else(|| fonts.fonts.iter().find(|f| f.name == key))
+}
+
+fn layout_template_inner(
+    tpl: &CopyTemplate,
+    fonts: &FontLibrary,
+    default_font: Option<&Gfont>,
+    fallback: bool,
+) -> Result<Artwork> {
     let page = tpl.effective_page();
     let mut strokes: Vec<Stroke> = Vec::new();
+    let mut missing_glyphs: Vec<char> = Vec::new();
+    let mut fallback_glyphs: Vec<char> = Vec::new();
+    let has_text = tpl
+        .items
+        .iter()
+        .any(|it| !it.text.trim().is_empty() && it.w > 0.0 && it.h > 0.0);
+    if has_text && fonts.fonts.is_empty() {
+        return Err(Error::InvalidData("未加载任何字库".into()));
+    }
     for item in &tpl.items {
         if item.text.is_empty() || item.w <= 0.0 || item.h <= 0.0 {
             continue;
         }
-        let font = resolve_item_font(item, fonts, default_font);
-        let Some(font) = font else { continue };
+        let Some(primary) = resolve_item_font(item, fonts, default_font) else {
+            continue;
+        };
+        // 主字库优先，其余字库作为回退候选（按策略决定是否启用）
+        let mut refs: Vec<&Gfont> = vec![primary];
+        for f in &fonts.fonts {
+            if !std::ptr::eq(f, primary) && f.font_size > 0 {
+                refs.push(f);
+            }
+        }
+        let policy = if fallback {
+            FallbackPolicy::All
+        } else {
+            FallbackPolicy::PunctuationOnly
+        };
         let (first, hang) = match item.indent.kind {
             IndentKind::FirstLine => (item.indent.value, 0.0),
             IndentKind::Hanging => (0.0, item.indent.value),
             IndentKind::None => (0.0, 0.0),
         };
+        // 文本框 x=0 时字形贴页边会被裁切：默认向框内缩进 0.5mm 安全边距
         let sub = PageTemplate {
             width: item.w,
             height: item.h,
-            left: item.indent.left.max(0.0),
-            right: item.indent.right.max(0.0),
+            left: item.indent.left.max(0.0) + TEMPLATE_EDGE_INSET,
+            right: item.indent.right.max(0.0) + TEMPLATE_EDGE_INSET,
             top: 0.0,
             bottom: 0.0,
             rotation: 0.0,
@@ -196,16 +305,25 @@ pub fn layout_template(
             first_line_indent: first as f32,
             hanging_indent: hang as f32,
         };
-        if let Ok(art) = layout_text(&item.text, &tp, font) {
-            if let Some(p) = art.pages.first() {
-                for s in &p.strokes {
-                    let pts = s
-                        .points
-                        .iter()
-                        .map(|pt| Point::new(pt.x + item.x, pt.y + item.y))
-                        .collect();
-                    strokes.push(Stroke::new(pts, s.closed));
-                }
+        let art = layout_text_with_policy(&item.text, &tp, &refs, policy)?;
+        for &c in &art.missing_glyphs {
+            if !missing_glyphs.contains(&c) {
+                missing_glyphs.push(c);
+            }
+        }
+        for &c in &art.fallback_glyphs {
+            if !fallback_glyphs.contains(&c) {
+                fallback_glyphs.push(c);
+            }
+        }
+        if let Some(p) = art.pages.first() {
+            for s in &p.strokes {
+                let pts = s
+                    .points
+                    .iter()
+                    .map(|pt| Point::new(pt.x + item.x, pt.y + item.y))
+                    .collect();
+                strokes.push(Stroke::new(pts, s.closed));
             }
         }
     }
@@ -215,6 +333,8 @@ pub fn layout_template(
             size: Size::new(page.width, page.height),
             strokes,
         }],
+        missing_glyphs,
+        fallback_glyphs,
     })
 }
 
@@ -224,14 +344,16 @@ fn resolve_item_font<'a>(
     default: Option<&'a Gfont>,
 ) -> Option<&'a Gfont> {
     if let Some(key) = item.font.as_deref().filter(|s| !s.is_empty()) {
-        if let Some(f) = fonts.find(key) {
-            return Some(f);
-        }
-        if let Some(f) = fonts.find_by_file_name(key) {
+        if let Some(f) = find_font(fonts, key) {
             return Some(f);
         }
     }
-    default.or_else(|| fonts.fonts.first())
+    default.or_else(|| {
+        fonts
+            .fonts
+            .iter()
+            .find(|f| f.font_size > 0 && f.glyph_count() > 0)
+    })
 }
 
 #[cfg(test)]

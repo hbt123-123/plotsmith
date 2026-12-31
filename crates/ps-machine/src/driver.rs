@@ -571,6 +571,7 @@ mod tests {
                     false,
                 )],
             }],
+            ..Default::default()
         }
     }
 
@@ -847,6 +848,7 @@ mod tests {
                     false,
                 )],
             }],
+            ..Default::default()
         };
         let job = plan(&art, &options(600, 1200));
         d.run_job(&job).await.unwrap();

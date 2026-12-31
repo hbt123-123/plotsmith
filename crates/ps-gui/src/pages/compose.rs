@@ -16,8 +16,8 @@ impl PlotSmithApp {
     pub(crate) fn compose_page(&mut self, ui: &mut egui::Ui) {
         egui::SidePanel::right("compose_preview")
             .resizable(true)
-            .default_width(320.0)
-            .min_width(200.0)
+            .default_width(380.0)
+            .min_width(260.0)
             .show_inside(ui, |ui| self.compose_preview_panel(ui));
         egui::SidePanel::left("compose_types")
             .resizable(false)
@@ -26,11 +26,13 @@ impl PlotSmithApp {
         self.compose_form(ui);
     }
 
-    /// 二级导航：按类别列出十个内容类型。
+    /// 二级导航：按类别列出十一个内容类型。
     fn compose_type_list(&mut self, ui: &mut egui::Ui) {
         ui.add_space(6.0);
         ui.label(egui::RichText::new("内容类型").strong().size(14.0));
         ui.add_space(4.0);
+        let has_fonts = !self.app.fonts.fonts.is_empty();
+        let loading_fonts = self.font_scan_rx.is_some();
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
@@ -39,28 +41,45 @@ impl PlotSmithApp {
                     ui.label(egui::RichText::new(group).small().color(MUTED));
                     for &tab in tabs {
                         let selected = self.tab == tab;
-                        let text = egui::RichText::new(tab.label()).size(13.0);
+                        let available = !tab_uses_font(tab) || has_fonts || loading_fonts;
+                        let text = egui::RichText::new(if available {
+                            tab.label().to_string()
+                        } else {
+                            format!("{}（需字库）", tab.label())
+                        })
+                        .size(13.0);
                         let text = if selected {
                             text.strong().color(egui::Color32::WHITE)
-                        } else {
+                        } else if available {
                             text.color(crate::TEXT)
+                        } else {
+                            text.color(MUTED)
                         };
                         let resp = ui
-                            .add_sized(
-                                [ui.available_width(), 26.0],
-                                egui::Button::new(text)
-                                    .fill(if selected {
-                                        ACCENT.linear_multiply(0.30)
-                                    } else {
-                                        egui::Color32::TRANSPARENT
-                                    })
-                                    .stroke(if selected {
-                                        egui::Stroke::new(1.0_f32, ACCENT)
-                                    } else {
-                                        egui::Stroke::NONE
-                                    }),
+                            .add_enabled_ui(available, |ui| {
+                                ui.add_sized(
+                                    [ui.available_width(), 26.0],
+                                    egui::Button::new(text)
+                                        .fill(if selected {
+                                            egui::Color32::from_rgb(52, 68, 156)
+                                        } else {
+                                            egui::Color32::TRANSPARENT
+                                        })
+                                        .stroke(if selected {
+                                            egui::Stroke::new(1.0_f32, ACCENT)
+                                        } else {
+                                            egui::Stroke::NONE
+                                        }),
+                                )
+                            })
+                            .inner;
+                        let resp = if available {
+                            resp.on_hover_text(tab.hint())
+                        } else {
+                            resp.on_disabled_hover_text(
+                                "需要先在「字库」卡片或设置页加载 .gfont 字库",
                             )
-                            .on_hover_text(tab.hint());
+                        };
                         if resp.clicked() && !selected {
                             self.switch_tab(tab);
                         }
@@ -105,11 +124,32 @@ impl PlotSmithApp {
         ui.separator();
 
         let mut file_loaded = false;
+        let font_names: Vec<String> = self
+            .app
+            .fonts
+            .fonts
+            .iter()
+            .map(|f| {
+                if f.title.is_empty() {
+                    f.name.clone()
+                } else {
+                    f.title.clone()
+                }
+            })
+            .collect();
+        let global_font = self
+            .app
+            .fonts
+            .fonts
+            .get(self.selected_font)
+            .map(|f| f.title.clone())
+            .unwrap_or_default();
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 card(ui, "输入与参数", |ui| {
-                    file_loaded = tabs::params_ui(tab, &mut self.tabs, ui);
+                    file_loaded =
+                        tabs::params_ui(tab, &mut self.tabs, ui, &font_names, &global_font);
                 });
                 if tab_uses_font(tab) {
                     ui.add_space(8.0);
@@ -204,14 +244,30 @@ impl PlotSmithApp {
                 .spacing([10.0, 4.0])
                 .show(ui, |ui| {
                     ui.label("左边距");
-                    ui.add(egui::DragValue::new(&mut self.tabs.margin_left).range(0.0..=60.0));
+                    ui.add(
+                        egui::DragValue::new(&mut self.tabs.margin_left)
+                            .range(0.0..=60.0)
+                            .suffix(" mm"),
+                    );
                     ui.label("右边距");
-                    ui.add(egui::DragValue::new(&mut self.tabs.margin_right).range(0.0..=60.0));
+                    ui.add(
+                        egui::DragValue::new(&mut self.tabs.margin_right)
+                            .range(0.0..=60.0)
+                            .suffix(" mm"),
+                    );
                     ui.end_row();
                     ui.label("上边距");
-                    ui.add(egui::DragValue::new(&mut self.tabs.margin_top).range(0.0..=60.0));
+                    ui.add(
+                        egui::DragValue::new(&mut self.tabs.margin_top)
+                            .range(0.0..=60.0)
+                            .suffix(" mm"),
+                    );
                     ui.label("下边距");
-                    ui.add(egui::DragValue::new(&mut self.tabs.margin_bottom).range(0.0..=60.0));
+                    ui.add(
+                        egui::DragValue::new(&mut self.tabs.margin_bottom)
+                            .range(0.0..=60.0)
+                            .suffix(" mm"),
+                    );
                     ui.end_row();
                 });
             ui.label(
@@ -276,6 +332,30 @@ impl PlotSmithApp {
                 );
             }
         });
+        if let Some(art) = &self.artwork {
+            if !art.missing_glyphs.is_empty() {
+                ui.label(
+                    egui::RichText::new(format!(
+                        "缺字 {} 个：{}（已留空，可勾选「字库回退」或更换字库）",
+                        art.missing_glyphs.len(),
+                        art.missing_summary()
+                    ))
+                    .small()
+                    .color(DANGER),
+                );
+            }
+            if !art.fallback_glyphs.is_empty() {
+                ui.label(
+                    egui::RichText::new(format!(
+                        "已从其他字库回退 {} 字：{}",
+                        art.fallback_glyphs.len(),
+                        art.fallback_summary()
+                    ))
+                    .small()
+                    .color(WARN),
+                );
+            }
+        }
         ui.separator();
 
         let Some(art) = self.artwork.clone() else {

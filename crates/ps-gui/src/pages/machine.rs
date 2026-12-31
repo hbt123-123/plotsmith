@@ -374,39 +374,69 @@ impl PlotSmithApp {
                     )
                     .clicked()
                 {
-                    self.start_export_gcode();
+                    self.request_export_gcode();
                 }
                 if self.gcode_export_id.is_some() {
                     ui.spinner();
                 }
             });
+            let resolved = self.resolved_gcode_path();
             ui.label(
-                egui::RichText::new("按当前固件方言生成程序并写入文件；导出结果同时用于下发。")
+                egui::RichText::new(format!("将保存到：{}", resolved.display()))
                     .small()
-                    .weak(),
+                    .color(MUTED),
+            );
+            ui.label(
+                egui::RichText::new(
+                    "按当前固件方言生成程序并写入文件；多页作业自动插入换页注释，导出结果同时用于下发。",
+                )
+                .small()
+                .weak(),
             );
         });
     }
 
-    /// 命令日志卡片。
+    /// 命令日志卡片（固定宽度、可选中复制、可导出 .log）。
     fn log_card(&mut self, ui: &mut egui::Ui) {
         card(ui, "命令日志", |ui| {
+            ui.set_min_width(ui.available_width());
             ui.horizontal(|ui| {
                 ui.label(
                     egui::RichText::new("设备收发与错误记录（最多保留 400 行）")
                         .small()
                         .weak(),
                 );
+                if ui.small_button("复制全部").clicked() {
+                    let text = self.log.join("\n");
+                    ui.ctx().copy_text(text);
+                    self.status = format!("已复制 {} 行日志到剪贴板", self.log.len());
+                }
+                if ui.small_button("导出日志").clicked() {
+                    let dir = self.default_export_dir();
+                    let path = dir.join(format!("plotsmith-log-{}.log", chrono_like_stamp()));
+                    let res = std::fs::create_dir_all(&dir)
+                        .and_then(|()| std::fs::write(&path, self.log.join("\n")));
+                    match res {
+                        Ok(()) => {
+                            self.status = format!("日志已导出：{}", path.display());
+                            self.push_log(format!("[信息] 日志已导出 {}", path.display()));
+                        }
+                        Err(e) => self.status = format!("导出日志失败：{e}"),
+                    }
+                }
                 if ui.small_button("清空").clicked() {
                     self.log.clear();
                 }
             });
+            let log_width = ui.available_width();
             egui::Frame::canvas(ui.style())
                 .fill(crate::CANVAS)
                 .show(ui, |ui| {
+                    ui.set_width(log_width);
                     egui::ScrollArea::vertical()
                         .max_height(220.0)
                         .min_scrolled_height(120.0)
+                        .auto_shrink([false, false])
                         .id_salt("log")
                         .stick_to_bottom(true)
                         .show(ui, |ui| {
@@ -415,16 +445,21 @@ impl PlotSmithApp {
                                     crate::ACCENT
                                 } else if line.starts_with("<<<") {
                                     OK
-                                } else if line.starts_with("[错误]") {
+                                } else if line.starts_with("[错误]")
+                                    || line.starts_with("[连接失败]")
+                                {
                                     DANGER
                                 } else {
                                     MUTED
                                 };
-                                ui.label(
-                                    egui::RichText::new(line)
-                                        .monospace()
-                                        .size(11.0)
-                                        .color(color),
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(line)
+                                            .monospace()
+                                            .size(11.0)
+                                            .color(color),
+                                    )
+                                    .selectable(true),
                                 );
                             }
                         });
@@ -563,4 +598,12 @@ impl PlotSmithApp {
             );
         }
     }
+}
+
+/// 简单时间戳（本地时间秒级，用于日志文件名）。
+fn chrono_like_stamp() -> String {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    format!("{}", now.as_secs())
 }

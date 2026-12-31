@@ -59,19 +59,19 @@ pub fn trace_skeleton(mask: &[u8], width: usize, height: usize) -> Vec<Vec<Point
                 degree: &[u8]|
      -> Vec<Point> {
         let mut path = vec![Point::new(start.0 as f64, start.1 as f64)];
-        let mut prev = idx(start.0, start.1);
         let mut cur = start;
         loop {
+            let cur_i = idx(cur.0, cur.1);
             let next = neighbors(cur.0, cur.1).into_iter().find(|&(nx, ny)| {
                 let ni = idx(nx, ny);
-                ni != prev && !used.contains(&edge_key(prev, ni))
+                // 检查“当前像素 → 候选邻点”这条边是否已走过（不能拿上一条边做判断）
+                !used.contains(&edge_key(cur_i, ni))
             });
             match next {
                 Some((nx, ny)) => {
                     let ni = idx(nx, ny);
-                    used.insert(edge_key(prev, ni));
+                    used.insert(edge_key(cur_i, ni));
                     path.push(Point::new(nx as f64, ny as f64));
-                    prev = ni;
                     cur = (nx, ny);
                     // 到达端点或 junction 停止（junction 可被多条路径共享）
                     if degree[ni] != 2 {
@@ -119,7 +119,89 @@ pub fn trace_skeleton(mask: &[u8], width: usize, height: usize) -> Vec<Vec<Point
             }
         }
     }
+    stitch_paths(paths)
+}
+
+/// 把共享端点且连接唯一（恰有两条边相交于该像素，即度为 2）的折线首尾拼接，
+/// 避免骨架阶梯/像素级追踪把一条连续笔画拆成大量 2 点碎片。
+fn stitch_paths(mut paths: Vec<Vec<Point>>) -> Vec<Vec<Point>> {
+    use std::collections::HashMap;
+    let key = |p: &Point| (p.x.round() as i64, p.y.round() as i64);
+    loop {
+        let mut ends: HashMap<(i64, i64), Vec<(usize, bool)>> = HashMap::new();
+        for (i, path) in paths.iter().enumerate() {
+            if path.len() < 2 {
+                continue;
+            }
+            let first = key(&path[0]);
+            let last = key(path.last().unwrap());
+            if first == last {
+                continue; // 闭合环不参与端点拼接
+            }
+            ends.entry(first).or_default().push((i, false));
+            ends.entry(last).or_default().push((i, true));
+        }
+        let mut merged_any = false;
+        for list in ends.values() {
+            if list.len() != 2 || list[0].0 == list[1].0 {
+                continue;
+            }
+            let (mut ia, a_last) = list[0];
+            let (mut ib, b_last) = list[1];
+            if ia > ib {
+                std::mem::swap(&mut ia, &mut ib);
+                let _ = a_last;
+            }
+            // 按方向把 b 接到 a 后面
+            let a = paths[ia].clone();
+            let b = paths[ib].clone();
+            let joined = if !a_last && !b_last {
+                // a.first == b.first：b 反向后接 a
+                if a.last() == Some(&b[1]) {
+                    None
+                } else {
+                    let mut out: Vec<Point> = b.iter().rev().cloned().collect();
+                    out.extend(a.iter().skip(1).cloned());
+                    Some(out)
+                }
+            } else {
+                connect(a, b, a_last, b_last)
+            };
+            let Some(out) = joined else { continue };
+            paths[ia] = out;
+            paths.remove(ib);
+            merged_any = true;
+            break;
+        }
+        if !merged_any {
+            break;
+        }
+    }
     paths
+}
+
+fn connect(a: Vec<Point>, b: Vec<Point>, a_last: bool, b_last: bool) -> Option<Vec<Point>> {
+    let same = |p: &Point, q: &Point| (p.x - q.x).abs() < 1e-9 && (p.y - q.y).abs() < 1e-9;
+    let (left, mut right) = if a_last {
+        (a, b)
+    } else {
+        let mut r = a;
+        r.reverse();
+        (r, b)
+    };
+    if b_last {
+        right.reverse();
+    }
+    // 现在 left 的末端应等于 right 的起点，否则尝试反向
+    if !same(left.last().unwrap(), &right[0]) {
+        right.reverse();
+        if !same(left.last().unwrap(), &right[0]) {
+            return None;
+        }
+    }
+    let mut out = left;
+    out.extend(right.into_iter().skip(1));
+    Some(out)
 }
 
 #[cfg(test)]

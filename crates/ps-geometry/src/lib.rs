@@ -407,6 +407,7 @@ pub fn place_on_page(polylines: &[Polyline], page: &PageTemplate) -> Result<Artw
                 size,
                 strokes: Vec::new(),
             }],
+            ..Default::default()
         });
     };
     let bw = (bbox.max.x - bbox.min.x).max(1e-9);
@@ -433,6 +434,7 @@ pub fn place_on_page(polylines: &[Polyline], page: &PageTemplate) -> Result<Artw
             size,
             strokes,
         }],
+        ..Default::default()
     })
 }
 

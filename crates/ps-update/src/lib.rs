@@ -49,6 +49,17 @@ pub enum UpdateError {
 
 pub type Result<T, E = UpdateError> = std::result::Result<T, E>;
 
+/// 把更新错误转成面向用户的中文提示（网络/代理问题不直接暴露原始 TLS 错误）。
+pub fn friendly_error(err: &UpdateError, current_version: &str) -> String {
+    match err {
+        UpdateError::Http(_) | UpdateError::Io(_) => format!(
+            "无法连接更新服务器（可能受网络或代理限制），当前版本 {current_version} 可继续使用"
+        ),
+        UpdateError::Manifest(msg) => format!("更新服务器返回的清单无效：{msg}"),
+        other => other.to_string(),
+    }
+}
+
 /// 某个平台对应的更新包。
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct UpdateAsset {
@@ -176,8 +187,10 @@ impl Updater {
     /// 拉取更新清单。
     pub fn fetch(&self) -> Result<UpdateManifest> {
         let agent = ureq::AgentBuilder::new()
-            .timeout_connect(Duration::from_secs(15))
-            .timeout_read(Duration::from_secs(60))
+            .timeout_connect(Duration::from_secs(5))
+            .timeout_read(Duration::from_secs(8))
+            // 整体 10 秒超时：避免网络不可达时检查更新长时间阻塞
+            .timeout(Duration::from_secs(10))
             .try_proxy_from_env(true)
             .user_agent(USER_AGENT)
             .build();
@@ -471,6 +484,15 @@ mod tests {
         let (os, arch) = key.split_once('-').expect("平台标识应包含 '-'");
         assert!(matches!(os, "windows" | "linux" | "macos" | "freebsd"));
         assert!(!arch.is_empty());
+    }
+
+    #[test]
+    fn http_errors_map_to_friendly_chinese_message() {
+        let err = UpdateError::Http("tls timeout".into());
+        let msg = friendly_error(&err, "0.1.8");
+        assert!(msg.contains("无法连接更新服务器"), "{msg}");
+        assert!(msg.contains("当前版本 0.1.8 可继续使用"), "{msg}");
+        assert!(!msg.contains("tls"), "{msg}");
     }
 
     #[test]

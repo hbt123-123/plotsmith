@@ -81,6 +81,12 @@ pub struct Page {
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct Artwork {
     pub pages: Vec<Page>,
+    /// 排版阶段未能找到字形的字符（按首次出现顺序去重）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub missing_glyphs: Vec<char>,
+    /// 从非主字库回退取到的字符（按首次出现顺序去重），用于告知用户替换了哪些字符。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fallback_glyphs: Vec<char>,
 }
 
 impl Artwork {
@@ -90,6 +96,30 @@ impl Artwork {
 
     pub fn is_empty(&self) -> bool {
         self.pages.iter().all(|page| page.strokes.is_empty())
+    }
+
+    /// 合并子排版结果中的缺字与回退字符（保持首次出现顺序、去重）。
+    pub fn merge_diagnostics(&mut self, other: &Artwork) {
+        for &c in &other.missing_glyphs {
+            if !self.missing_glyphs.contains(&c) {
+                self.missing_glyphs.push(c);
+            }
+        }
+        for &c in &other.fallback_glyphs {
+            if !self.fallback_glyphs.contains(&c) {
+                self.fallback_glyphs.push(c);
+            }
+        }
+    }
+
+    /// 缺字清单（紧凑字符串，便于命令行与界面提示）。
+    pub fn missing_summary(&self) -> String {
+        self.missing_glyphs.iter().collect()
+    }
+
+    /// 回退替换清单。
+    pub fn fallback_summary(&self) -> String {
+        self.fallback_glyphs.iter().collect()
     }
 }
 
@@ -112,6 +142,7 @@ mod tests {
         };
         let artwork = Artwork {
             pages: vec![page(2), page(3)],
+            ..Default::default()
         };
         assert_eq!(artwork.stroke_count(), 5);
         assert!(!artwork.is_empty());

@@ -174,6 +174,8 @@ pub struct GrblDialect {
     pub config: DialectConfig,
     /// 固件版本串（握手时由 `Grbl 1.1f` 横幅解析），用于决定点动语法与 `$` 设置。
     pub version: Option<String>,
+    /// 最近一次发出的走线进给（相同进给时省略重复的 F 值）。
+    last_feed: Option<u32>,
 }
 
 impl GrblDialect {
@@ -181,6 +183,7 @@ impl GrblDialect {
         Self {
             config,
             version: None,
+            last_feed: None,
         }
     }
 
@@ -250,6 +253,7 @@ impl Dialect for GrblDialect {
     }
 
     fn begin(&mut self) -> Vec<String> {
+        self.last_feed = None;
         let mut lines = split_script(&self.config.start_gcode);
         lines.push("G21".into());
         lines.push("G90".into());
@@ -279,7 +283,12 @@ impl Dialect for GrblDialect {
     }
 
     fn linear(&mut self, to: Point, feed: u32) -> Vec<String> {
-        vec![self.line("G1", to.x, to.y, feed)]
+        let mut line = format!("G1 X{}Y{}", fmt3(to.x), fmt3(to.y));
+        if self.last_feed != Some(feed) {
+            line.push_str(&format!("F{feed}"));
+            self.last_feed = Some(feed);
+        }
+        vec![line]
     }
 
     fn home(&mut self) -> Vec<String> {
@@ -395,11 +404,17 @@ impl Dialect for GrblDialect {
 pub struct MarlinDialect {
     pub config: DialectConfig,
     pub kat: bool,
+    /// 最近一次发出的走线进给（相同进给时省略重复的 F 值）。
+    last_feed: Option<u32>,
 }
 
 impl MarlinDialect {
     pub fn new(config: DialectConfig, kat: bool) -> Self {
-        Self { config, kat }
+        Self {
+            config,
+            kat,
+            last_feed: None,
+        }
     }
 
     fn pen_line(&self, up: bool) -> String {
@@ -461,6 +476,7 @@ impl Dialect for MarlinDialect {
     }
 
     fn begin(&mut self) -> Vec<String> {
+        self.last_feed = None;
         if self.kat {
             // KAT 的 begin 只绑定驱动，不输出指令（见 kat/a.java）
             return Vec::new();
@@ -503,7 +519,12 @@ impl Dialect for MarlinDialect {
     }
 
     fn linear(&mut self, to: Point, feed: u32) -> Vec<String> {
-        vec![format!("G1 X{}Y{}F{feed}", fmt3(to.x), fmt3(to.y))]
+        let mut line = format!("G1 X{}Y{}", fmt3(to.x), fmt3(to.y));
+        if self.last_feed != Some(feed) {
+            line.push_str(&format!("F{feed}"));
+            self.last_feed = Some(feed);
+        }
+        vec![line]
     }
 
     fn home(&mut self) -> Vec<String> {
@@ -806,12 +827,55 @@ impl EbbDialect {
 /// - `PenDown` 后紧跟落笔延时是否输出由方言（Grbl/Marlin）在 `pen()` 内不处理，
 ///   这里由 `Action` 序列自身保证 `PenDown` 只出现一次。
 pub fn emit_program(toolpath: &crate::plan::Toolpath, dialect: &mut dyn Dialect) -> String {
+    emit_program_pages(toolpath, dialect, &[])
+}
+
+/// 与 [`emit_program`] 相同，但按页动作区间在多页之间插入抬笔与换页注释。
+///
+/// 第 2 页起在页首插入 `; ---- PAGE n/total ---- 请暂停/换纸后继续`（注释行，
+/// 不改变固件状态），并在插入前抬笔，避免笔停在落笔状态跨页。
+pub fn emit_program_with_pages(
+    toolpath: &crate::plan::Toolpath,
+    dialect: &mut dyn Dialect,
+    page_ranges: &[std::ops::Range<usize>],
+) -> String {
+    emit_program_pages(toolpath, dialect, page_ranges)
+}
+
+fn emit_program_pages(
+    toolpath: &crate::plan::Toolpath,
+    dialect: &mut dyn Dialect,
+    page_ranges: &[std::ops::Range<usize>],
+) -> String {
     let ending = dialect.line_ending();
     let mut lines: Vec<String> = Vec::new();
     lines.extend(dialect.begin());
 
+    let total_pages = page_ranges.len();
+    let mut page_starts: Vec<(usize, usize)> = page_ranges
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| !r.is_empty())
+        .map(|(i, r)| (r.start, i + 1))
+        .collect();
+    page_starts.sort_by_key(|&(start, _)| start);
+    let mut next_marker = 0usize;
+
     let mut pen_is_down = false;
-    for action in &toolpath.actions {
+    for (idx, action) in toolpath.actions.iter().enumerate() {
+        while next_marker < page_starts.len() && idx == page_starts[next_marker].0 {
+            let (_, page_no) = page_starts[next_marker];
+            if page_no > 1 {
+                if pen_is_down {
+                    lines.extend(dialect.pen(false));
+                    pen_is_down = false;
+                }
+                lines.push(format!(
+                    "; ---- PAGE {page_no}/{total_pages} ---- 请暂停/换纸后继续"
+                ));
+            }
+            next_marker += 1;
+        }
         use crate::plan::Action;
         match action {
             Action::PenUp => {
@@ -859,6 +923,7 @@ mod tests {
                     false,
                 )],
             }],
+            ..Default::default()
         }
     }
 
@@ -888,6 +953,28 @@ mod tests {
         let text = emit_program(&tp, &mut d);
         let expected = "G21\r\nG90\r\nF1000\r\nM5\r\nG0 X10.000Y20.000F2000\r\nM3S1000\r\nG1 X30.000Y40.000F1000\r\nM5\r\nG4 P0.2\r\nG90G0 X0Y0\r\n";
         assert_eq!(text, expected);
+    }
+
+    #[test]
+    fn paged_program_marks_pages_and_omits_repeated_feed() {
+        use std::ops::Range;
+        let mut d = GrblDialect::new(DialectConfig::new(profile(Firmware::Grbl)));
+        let mut artwork = sample_artwork();
+        artwork.pages.push(artwork.pages[0].clone());
+        let tp = plan(&artwork, &options());
+        let ranges = crate::plan::page_action_ranges(&artwork);
+        assert_eq!(ranges.len(), 2);
+        let text = crate::dialect::emit_program_pages(&tp, &mut d, &ranges);
+        assert!(text.contains("; ---- PAGE 2/2 ----"), "text={text}");
+        assert!(
+            text.contains("\r\n; ---- PAGE 2/2 ----"),
+            "注释行使用方言行结束符"
+        );
+        let g1: Vec<&str> = text.lines().filter(|l| l.starts_with("G1 ")).collect();
+        assert_eq!(g1.len(), 2, "g1={g1:?}");
+        assert!(g1[0].ends_with("F1000"), "首条走线带 F: {}", g1[0]);
+        assert!(!g1[1].contains('F'), "相同进给省略重复 F: {}", g1[1]);
+        let _ = Range::<usize> { start: 0, end: 0 };
     }
 
     #[test]

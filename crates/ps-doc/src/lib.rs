@@ -15,6 +15,9 @@ use ps_core::{Error, Result};
 pub use docx::{extract_docx, DocTable, Paragraph, TableCell, VMerge};
 pub use xlsx::{extract_xlsx, Cell, Sheet};
 
+/// 合并单元格区域 `(r0, c0, r1, c1)`（0 起、闭区间）。
+pub type MergeRange = (usize, usize, usize, usize);
+
 /// 抽取后的统一文档模型。
 #[derive(Debug, Clone, Default)]
 pub struct ExtractedDoc {

@@ -185,7 +185,7 @@ impl Default for ThinningParams {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SquiggleParams {
-    /// 每毫米行数（1..10，默认 2）。
+    /// 每毫米行数（0.1..20，默认 0.5：照片/线稿均不至于糊成实心块）。
     pub lines_per_mm: f32,
     /// 弯曲强度（最大振幅，px，0..20，默认 6）。
     pub strength: f32,
@@ -200,7 +200,7 @@ pub struct SquiggleParams {
 impl Default for SquiggleParams {
     fn default() -> Self {
         Self {
-            lines_per_mm: 2.0,
+            lines_per_mm: 0.5,
             strength: 6.0,
             detail: 1.475,
             smooth: 130.5,
@@ -214,7 +214,7 @@ impl Default for SquiggleParams {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LinesParams {
-    /// 每毫米行数（原「每毫米行数」滑块 1..10，默认 3）。
+    /// 每毫米行数（0.1..10，默认 0.5；扫描行距 = PX_PER_MM / tool_size）。
     pub tool_size: f32,
     pub scan_mode: ScanMode,
     /// 灰度阈值（0..255，默认 153）。
@@ -224,7 +224,7 @@ pub struct LinesParams {
 impl Default for LinesParams {
     fn default() -> Self {
         Self {
-            tool_size: 3.0,
+            tool_size: 0.5,
             scan_mode: ScanMode::Horizontal,
             gray_threshold: 153,
         }

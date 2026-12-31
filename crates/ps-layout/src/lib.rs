@@ -19,10 +19,15 @@ use ps_core::{
 };
 use ps_font::{FontLibrary, Gfont};
 
-pub use grid::{layout_grid, layout_grid_artwork, GridLine};
-pub use table::{layout_table, TableData};
-pub use template::{layout_template, CopyTemplate, Indent, IndentKind, TextItem};
-pub use text::{layout_text, layout_text_with, rows_for_page, TAIL_FORBIDDEN};
+pub use grid::{layout_grid, layout_grid_artwork, layout_grid_with, GridLine};
+pub use table::{layout_table, layout_table_with, TableData};
+pub use template::{
+    layout_template, layout_template_with, CopyTemplate, Indent, IndentKind, TextItem,
+};
+pub use text::{
+    is_fullwidth_punctuation, layout_text, layout_text_with, layout_text_with_policy,
+    rows_for_page, FallbackPolicy, TAIL_FORBIDDEN,
+};
 
 /// 排版调度器：按 [`LayoutParams`] 变体选择对应引擎。
 ///
@@ -32,6 +37,8 @@ pub struct LayoutService {
     pub fonts: Arc<FontLibrary>,
     /// 可选：指定优先使用的字库名（`title`/文件名/`name`）。
     pub font_name: Option<String>,
+    /// 字库回退开关：开启后任意缺字按字库顺序回退；关闭时仅全角标点允许同码位回退。
+    pub fallback: bool,
 }
 
 impl LayoutService {
@@ -44,6 +51,7 @@ impl LayoutService {
         Self {
             fonts,
             font_name: None,
+            fallback: false,
         }
     }
 
@@ -52,11 +60,13 @@ impl LayoutService {
         self
     }
 
-    fn resolve_font(&self) -> Option<&Gfont> {
+    pub fn with_fallback(mut self, fallback: bool) -> Self {
+        self.fallback = fallback;
+        self
+    }
+
+    fn find_font_by_key(&self, key: &str) -> Option<&Gfont> {
         let fonts = &self.fonts.fonts;
-        let Some(key) = self.font_name.as_deref() else {
-            return fonts.first();
-        };
         fonts
             .iter()
             .find(|f| f.title == key)
@@ -70,20 +80,85 @@ impl LayoutService {
                 })
             })
             .or_else(|| fonts.iter().find(|f| f.name == key))
-            .or_else(|| fonts.first())
+            .or_else(|| {
+                fonts.iter().find(|f| {
+                    f.path
+                        .as_ref()
+                        .and_then(|p| p.file_name())
+                        .and_then(|s| s.to_str())
+                        .is_some_and(|name| name == key || name == format!("{key}.gfont"))
+                })
+            })
     }
 
-    fn require_font(&self) -> Result<&Gfont> {
-        self.resolve_font()
-            .ok_or_else(|| Error::InvalidData("未加载任何字库".into()))
+    /// 指定字库优先；未指定时按输入文本覆盖字数挑选最合适的可用字库（避免默认落到只有 4 字的小字库）。
+    fn pick_font_for_text(&self, text: &str) -> Option<&Gfont> {
+        if let Some(key) = self.font_name.as_deref() {
+            if let Some(f) = self.find_font_by_key(key) {
+                return Some(f);
+            }
+        }
+        let chars: Vec<char> = {
+            let mut v: Vec<char> = Vec::new();
+            for c in text.chars() {
+                if !c.is_whitespace() && !v.contains(&c) {
+                    v.push(c);
+                }
+            }
+            v
+        };
+        let mut best: Option<(&Gfont, usize)> = None;
+        for font in &self.fonts.fonts {
+            if font.font_size <= 0 {
+                continue;
+            }
+            let score = chars
+                .iter()
+                .filter(|&&c| font.glyph_index(c).is_some())
+                .count();
+            if score > 0 && best.is_none_or(|(_, b)| score > b) {
+                best = Some((font, score));
+            }
+        }
+        best.map(|(f, _)| f)
+            .or_else(|| {
+                self.fonts
+                    .fonts
+                    .iter()
+                    .find(|f| f.font_size > 0 && f.glyph_count() > 0)
+            })
+            .or_else(|| self.fonts.fonts.first())
+    }
+
+    /// 主字库在前、其余可用字库在后的回退候选列表。
+    fn refs_with_primary<'a>(&'a self, primary: &'a Gfont) -> Vec<&'a Gfont> {
+        let mut refs: Vec<&Gfont> = vec![primary];
+        for f in &self.fonts.fonts {
+            if !std::ptr::eq(f, primary) && f.font_size > 0 {
+                refs.push(f);
+            }
+        }
+        refs
+    }
+
+    fn policy(&self) -> FallbackPolicy {
+        if self.fallback {
+            FallbackPolicy::All
+        } else {
+            FallbackPolicy::PunctuationOnly
+        }
     }
 
     fn layout_font_text(&self, text: &str, params: &TextParams) -> Result<Artwork> {
         if self.fonts.fonts.is_empty() {
             return Err(Error::InvalidData("未加载任何字库".into()));
         }
-        let refs: Vec<&Gfont> = self.fonts.fonts.iter().collect();
-        layout_text_with(text, params, &refs)
+        // 先按指定字库（未指定则按覆盖率挑选）确定主字库，再按字库顺序回退
+        let primary = self
+            .pick_font_for_text(text)
+            .ok_or_else(|| Error::InvalidData("未加载任何字库".into()))?;
+        let refs = self.refs_with_primary(primary);
+        layout_text_with_policy(text, params, &refs, FallbackPolicy::All)
     }
 
     fn text_of(input: &SourceInput) -> Result<String> {
@@ -119,20 +194,27 @@ impl LayoutService {
         input: &SourceInput,
         params: &ps_core::TableParams,
     ) -> Result<Artwork> {
-        let font = self.require_font()?;
+        if self.fonts.fonts.is_empty() {
+            return Err(Error::InvalidData("未加载任何字库".into()));
+        }
         let (name, bytes) = Self::bytes_of(input)?;
         let name_ref = name.as_deref().unwrap_or("");
         let ext = std::path::Path::new(name_ref)
             .extension()
             .and_then(|e| e.to_str())
             .map(|e| e.to_ascii_lowercase());
+        let is_office = matches!(ext.as_deref(), Some("docx") | Some("xlsx") | Some("xlsm"));
         let mut data = TableData::default();
         match ps_doc::extract_bytes(name_ref, &bytes) {
             Ok(doc) => {
-                if let Some(grid) = doc.first_table_grid(true) {
+                if let Some(table) = doc.tables.first() {
+                    let (grid, merges) = table.to_layout_grid(true);
                     data.rows = grid;
+                    data.merges = merges;
                 } else if let Some(sheet) = doc.sheets.first() {
-                    data.rows = sheet.to_text_grid(true);
+                    let (grid, merges) = sheet.to_layout_grid(true);
+                    data.rows = grid;
+                    data.merges = merges;
                     if !sheet.col_widths.is_empty() {
                         // Excel 列宽（字符单位）→ 像素（chars×7+5）→ mm（96dpi）
                         data.col_widths = Some(
@@ -149,20 +231,51 @@ impl LayoutService {
                             Some(sheet.row_heights.iter().map(|&h| h * 25.4 / 72.0).collect());
                     }
                 }
+                // DOCX 正文红字段落（排在表格前）
+                if ext.as_deref() == Some("docx") {
+                    data.paragraphs = doc
+                        .red_paragraphs()
+                        .into_iter()
+                        .filter(|p| !p.trim().is_empty())
+                        .collect();
+                }
             }
             Err(e) => {
                 // docx/xlsx 等二进制格式解析失败必须上报，
                 // 不能静默回退把压缩字节当分隔文本排出乱码
-                if matches!(ext.as_deref(), Some("docx") | Some("xlsx") | Some("xlsm")) {
+                if is_office {
                     return Err(e);
                 }
             }
         }
-        if data.rows.is_empty() {
+        if data.rows.is_empty() && data.paragraphs.is_empty() {
+            if is_office {
+                return Err(Error::InvalidData(
+                    "文档中没有可绘制的红字表格或红字段落".into(),
+                ));
+            }
             let text = String::from_utf8_lossy(&bytes);
             data = TableData::from_delimited(&text);
         }
-        layout_table(&data, params, font)
+        if data.is_blank() {
+            return Err(Error::InvalidData(
+                "没有可绘制内容：表格与段落均为空".into(),
+            ));
+        }
+        let mut combined = String::new();
+        for p in &data.paragraphs {
+            combined.push_str(p);
+        }
+        for row in &data.rows {
+            for cell in row {
+                combined.push_str(cell);
+            }
+        }
+        let primary = self
+            .pick_font_for_text(&combined)
+            .ok_or_else(|| Error::InvalidData("未加载任何字库".into()))?;
+        let refs = self.refs_with_primary(primary);
+        layout_table_with(&data, params, &refs, self.policy())
     }
 }
 
@@ -184,8 +297,11 @@ impl LayoutEngine for LayoutService {
         match params {
             LayoutParams::Text(p) => {
                 let text = Self::text_of(input)?;
-                let font = self.require_font()?;
-                layout_text(&text, p, font)
+                let primary = self
+                    .pick_font_for_text(&text)
+                    .ok_or_else(|| Error::InvalidData("未加载任何字库".into()))?;
+                let refs = self.refs_with_primary(primary);
+                layout_text_with_policy(&text, p, &refs, self.policy())
             }
             LayoutParams::FontText(p) => {
                 let text = Self::text_of(input)?;
@@ -193,8 +309,12 @@ impl LayoutEngine for LayoutService {
             }
             LayoutParams::Grid(p) => {
                 let text = Self::text_of(input)?;
-                let font = self.require_font()?;
-                layout_grid_artwork(&text, p, font)
+                let primary = self
+                    .pick_font_for_text(&text)
+                    .ok_or_else(|| Error::InvalidData("未加载任何字库".into()))?;
+                let refs = self.refs_with_primary(primary);
+                let (art, _) = layout_grid_with(&text, p, &refs, self.policy())?;
+                Ok(art)
             }
             LayoutParams::Table(p) => self.layout_table_input(input, p),
             LayoutParams::Image(p) => {
@@ -407,6 +527,53 @@ mod tests {
             )
             .unwrap();
         assert_eq!(art.stroke_count(), 1);
+    }
+
+    #[test]
+    fn font_text_uses_selected_primary_before_other_fonts() {
+        use ps_font::Glyph;
+        let make = |title: &str, size: f32, extra: Vec<char>| {
+            let mut glyphs = Vec::new();
+            for c in std::iter::once('中').chain(extra) {
+                let f = [0.0f32, -size, size, -size, size, 0.0, 0.0, 0.0, 0.0, -size];
+                glyphs.push(Glyph::from_raw(c, &f, &[0, 1, 1, 1, 1]));
+            }
+            let mut f = Gfont::from_glyphs("demo", title, 100, glyphs);
+            f.title = title.into();
+            f
+        };
+        // 字库顺序把大字形库放前面；选中主字库为 small 时应优先用 small 的“中”
+        let big = make("big", 20.0, vec!['甲']);
+        let small = make("small", 10.0, vec![]);
+        let mut service = LayoutService::new(FontLibrary::new(vec![big, small]));
+        service.font_name = Some("small".into());
+        service.fallback = true;
+        let (settings, profile) = ctx();
+        let ctx = ProcessContext {
+            settings: &settings,
+            profile: &profile,
+        };
+        let art = service
+            .layout(
+                &SourceInput::Text("中甲".into()),
+                &LayoutParams::FontText(text_params()),
+                &ctx,
+            )
+            .unwrap();
+        let first = &art.pages[0].strokes[0];
+        let max_x = first
+            .points
+            .iter()
+            .map(|p| p.x)
+            .fold(f64::NEG_INFINITY, f64::max);
+        let min_x = first
+            .points
+            .iter()
+            .map(|p| p.x)
+            .fold(f64::INFINITY, f64::min);
+        // small 字形宽 10 单位 * scale 0.1 = 1mm；big 为 2mm
+        assert!((max_x - min_x - 1.0).abs() < 1e-6, "应优先使用主字库 small");
+        assert_eq!(art.fallback_glyphs, vec!['甲']);
     }
 
     #[test]

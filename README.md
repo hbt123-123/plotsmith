@@ -16,7 +16,7 @@ PlotSmith 是一款用 Rust 编写的**笔式绘图机 / 写字机控制软件**
 | 分类 | 能力 |
 | --- | --- |
 | 文字排版 | 多行文字、字库回退、对齐（左/中/右/分散）、首行/悬挂缩进、自动分页 |
-| 版式 | 格子稿纸、DOCX/XLSX 红字表格、誊写模板（多文本框） |
+| 版式 | 格子稿纸、DOCX/XLSX 红字表格（合并单元格/内边距/DOCX 正文红字段落）、誊写模板（多文本框，GUI 可逐框选字体或继承全局） |
 | 图像矢量化 | 边缘轮廓、骨架单线、波浪线、扫描线填充四种模式 |
 | 矢量导入 | SVG、DXF（ASCII） |
 | 路径规划 | 坐标轴反转/交换/原点角、笔控模式（舵机/步进/挤出机/激光）、速度与延时 |
@@ -40,6 +40,11 @@ PlotSmith 是一款用 Rust 编写的**笔式绘图机 / 写字机控制软件**
 ## 快速开始
 
 需要 Rust 1.82+。
+
+> **桌面端图形要求**：`plotsmith-gui` 优先使用 OpenGL 2.0+ 渲染，失败时自动尝试 wgpu（Direct3D）备用后端；
+> 远程桌面 / 虚拟机若仅有 OpenGL 1.1，可安装 Mesa3D llvmpipe 软件渲染（把 `opengl32.dll`、
+> `libgallium_wgl.dll`、`dxil.dll` 放到程序目录并设置 `GALLIUM_DRIVER=llvmpipe`），或直接使用命令行
+> `plotsmith` 完成排版、预览与导出。窗口启动时默认最大化以适配高 DPI 屏幕。
 
 ```bash
 cargo test  --workspace --all-features     # 单元 + 夹具集成测试

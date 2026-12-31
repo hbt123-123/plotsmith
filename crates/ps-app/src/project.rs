@@ -1,6 +1,6 @@
 //! 项目文件 `.psm`（zip 容器）、自动保存与最近打开列表。
 //!
-//! 一个项目 = 一份可重新打开的工作站状态：当前标签页、十个标签页的全部参数、
+//! 一个项目 = 一份可重新打开的工作站状态：当前标签页、十一个标签页的全部参数、
 //! 已加载的字库名、固件、工作区（设置 + 机器档案含安全限位）以及内嵌的图像/矢量资产。
 //!
 //! 文件布局（与 `ps-font` / `ps-doc` 一致，复用 `zip = "2"`）：
@@ -21,8 +21,8 @@ use std::path::{Path, PathBuf};
 
 use ps_core::{
     Align, EdgeParams, Error, Firmware, GridParams, ImageMode, ImageParams, LayoutParams,
-    LinesParams, PageTemplate, Result, SourceInput, SquiggleParams, TextParams, ThinningParams,
-    VectorParams,
+    LinesParams, PageTemplate, Result, SourceInput, SquiggleParams, TableParams, TextParams,
+    ThinningParams, VectorParams,
 };
 use ps_layout::CopyTemplate;
 use ps_storage::JsonStore;
@@ -50,7 +50,7 @@ const MAX_ASSET_BYTES: u64 = 64 * 1024 * 1024;
 /// 内嵌资产条目数量上限。
 const MAX_ASSETS: usize = 8;
 
-/// 十个处理标签页。
+/// 十一个处理标签页。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum TabId {
@@ -59,6 +59,7 @@ pub enum TabId {
     Font,
     Template,
     Grid,
+    Table,
     Squiggle,
     Thinning,
     Edge,
@@ -68,11 +69,12 @@ pub enum TabId {
 }
 
 impl TabId {
-    pub const ALL: [TabId; 10] = [
+    pub const ALL: [TabId; 11] = [
         TabId::Note,
         TabId::Font,
         TabId::Template,
         TabId::Grid,
+        TabId::Table,
         TabId::Squiggle,
         TabId::Thinning,
         TabId::Edge,
@@ -87,6 +89,7 @@ impl TabId {
             TabId::Font => "字库",
             TabId::Template => "誊写模板",
             TabId::Grid => "格子",
+            TabId::Table => "表格",
             TabId::Squiggle => "波浪图",
             TabId::Thinning => "单线字",
             TabId::Edge => "边缘图",
@@ -102,6 +105,7 @@ impl TabId {
             TabId::Font => "字库回退：逐字在多个字库中查找可用字形",
             TabId::Template => "誊写模板：多文本框 + 首行/悬挂缩进 + 背景透明度",
             TabId::Grid => "每格一字：标点定位、行尾悬挂、自动分页",
+            TabId::Table => "DOCX/XLSX/TSV 红字表格：合并单元格、网格与内边距",
             TabId::Squiggle => "波浪线填充：按亮度调制振幅",
             TabId::Thinning => "Zhang–Suen 细化 → 骨架追踪（单线字）",
             TabId::Edge => "二值化 → 边界追踪 → 轮廓（可去杂点）",
@@ -111,11 +115,12 @@ impl TabId {
         }
     }
 
-    /// 当前标签页是否需要文件输入（图像 / SVG / DXF）。
+    /// 当前标签页是否需要文件输入（图像 / SVG / DXF / 表格文档）。
     pub fn needs_file(self) -> bool {
         matches!(
             self,
-            TabId::Squiggle
+            TabId::Table
+                | TabId::Squiggle
                 | TabId::Thinning
                 | TabId::Edge
                 | TabId::Lines
@@ -139,7 +144,7 @@ pub enum Job {
     Missing(&'static str),
 }
 
-/// 十个标签页共享 + 各自参数（纯数据，serde 化；界面渲染在 `ps-gui`）。
+/// 十一个标签页共享 + 各自参数（纯数据，serde 化；界面渲染在 `ps-gui`）。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ProjectTabState {
@@ -166,6 +171,13 @@ pub struct ProjectTabState {
     pub grid_row_gap: f32,
     pub grid_col_gap: f32,
     pub grid_font_size: f32,
+
+    // 表格（DOCX / XLSX / TSV）
+    pub table_cell_gap: f32,
+    pub table_draw_grid: bool,
+    pub table_font_size: f32,
+    pub table_line_height: f32,
+    pub table_align: Align,
 
     // 誊写模板
     pub template: CopyTemplate,
@@ -211,6 +223,11 @@ impl Default for ProjectTabState {
             grid_row_gap: 2.9,
             grid_col_gap: 0.0,
             grid_font_size: 100.0,
+            table_cell_gap: 0.0,
+            table_draw_grid: true,
+            table_font_size: 95.0,
+            table_line_height: 1.0,
+            table_align: Align::Left,
             template: CopyTemplate::default(),
             tpl_sel: 0,
             edge: EdgeParams::default(),
@@ -279,6 +296,26 @@ impl ProjectTabState {
                 }),
                 SourceInput::Text(self.text.clone()),
             ),
+            TabId::Table => {
+                let Some(data) = self.file_data.clone() else {
+                    return Job::Missing("请先加载 DOCX / XLSX / TSV 文件");
+                };
+                Job::Layout(
+                    LayoutParams::Table(TableParams {
+                        page,
+                        cell_gap: self.table_cell_gap,
+                        draw_grid: self.table_draw_grid,
+                        background_alpha: 1.0,
+                        font_size: self.table_font_size,
+                        line_height: self.table_line_height,
+                        align: self.table_align,
+                    }),
+                    SourceInput::Bytes {
+                        name: self.file_name.clone(),
+                        data,
+                    },
+                )
+            }
             TabId::Template => Job::Template(self.template.clone()),
             TabId::Edge
             | TabId::Thinning
@@ -725,6 +762,11 @@ impl ProjectService {
         out
     }
 
+    /// 清空最近打开记录。
+    pub fn clear_recent(&self) {
+        let _ = self.write_recent(&[]);
+    }
+
     /// 把 `path` 置顶写入最近打开列表。
     pub fn add_recent(&self, path: &Path) -> Result<()> {
         let mut list = self.recent();
@@ -845,6 +887,11 @@ mod tests {
             grid_row_gap: 4.5,
             grid_col_gap: 1.5,
             grid_font_size: 88.0,
+            table_cell_gap: 1.25,
+            table_draw_grid: false,
+            table_font_size: 80.0,
+            table_line_height: 1.2,
+            table_align: Align::Center,
             template,
             tpl_sel: 1,
             edge,
@@ -894,7 +941,7 @@ mod tests {
         assert_eq!(loaded.tab, TabId::Svg);
         assert_eq!(
             loaded.tabs, project.tabs,
-            "十个标签页参数/模板/资产应完全一致"
+            "十一个标签页参数/模板/资产应完全一致"
         );
         assert_eq!(
             loaded.tabs.file_data.as_deref(),
@@ -1214,6 +1261,9 @@ mod tests {
         let empty = ProjectTabState::default();
         assert!(matches!(empty.job(TabId::Edge, false), Job::Missing(msg) if msg.contains("图像")));
         assert!(
+            matches!(empty.job(TabId::Table, false), Job::Missing(msg) if msg.contains("DOCX"))
+        );
+        assert!(
             matches!(empty.job(TabId::Dxf, false), Job::Missing(msg) if msg.contains("SVG/DXF"))
         );
 
@@ -1221,6 +1271,7 @@ mod tests {
         assert!(!TabId::Note.needs_file());
         assert!(TabId::Svg.is_vector());
         assert!(!TabId::Lines.is_vector());
-        assert_eq!(TabId::ALL.len(), 10);
+        assert_eq!(TabId::ALL.len(), 11);
+        assert!(TabId::Table.needs_file());
     }
 }

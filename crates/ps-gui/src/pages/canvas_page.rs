@@ -253,24 +253,30 @@ impl PlotSmithApp {
                 ui.label("输出路径");
                 ui.add(
                     egui::TextEdit::singleline(&mut self.png_path)
-                        .desired_width(220.0)
+                        .desired_width(260.0)
                         .hint_text("preview.png"),
                 );
                 if ui
                     .add_enabled(self.png_export_id.is_none(), egui::Button::new("导出 PNG"))
                     .clicked()
                 {
-                    self.export_png();
+                    self.request_export_png();
                 }
                 if self.png_export_id.is_some() {
                     ui.spinner();
                 }
                 ui.label(
-                    egui::RichText::new("后台渲染当前预览首页，不依赖画布缩放。")
+                    egui::RichText::new("后台渲染当前预览页，不依赖画布缩放。")
                         .small()
                         .color(MUTED),
                 );
             });
+            let resolved = self.resolved_png_path();
+            ui.label(
+                egui::RichText::new(format!("将保存到：{}", resolved.display()))
+                    .small()
+                    .color(MUTED),
+            );
         });
         if self.simulation.is_some() {
             ui.add_space(2.0);
@@ -278,7 +284,7 @@ impl PlotSmithApp {
                 ui.label(egui::RichText::new("●").color(OK).small());
                 ui.label(
                     egui::RichText::new(
-                        "画布支持滚轮缩放、中键/空格拖拽平移、点击选中笔画、空格播放回放",
+                        "画布支持滚轮缩放、中键或空格+拖拽平移、点击选中笔画、Enter 播放/暂停回放",
                     )
                     .small()
                     .color(ACCENT),

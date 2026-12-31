@@ -75,6 +75,7 @@ cargo build --release --all-features -p ps-cli -p ps-gui
 New-Item -ItemType Directory -Force dist | Out-Null
 Copy-Item target/release/plotsmith.exe, target/release/plotsmith-gui.exe dist/
 Copy-Item README.md, LICENSE dist/
+Copy-Item docs/*.md dist/docs/
 Compress-Archive -Path dist/* -DestinationPath plotsmith-windows-x64.zip
 ```
 

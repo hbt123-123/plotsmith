@@ -82,14 +82,35 @@ impl PlotSmithApp {
         });
     }
 
-    /// 软件更新卡片：当前版本、更新源与检查入口。
+    /// 软件更新卡片：当前版本、更新源、内联状态与安装入口（不弹模态窗口）。
     fn update_settings_card(&mut self, ui: &mut egui::Ui) {
         let endpoint = ps_update::Updater::new().endpoint().to_string();
+        let mut check = false;
+        let mut install = false;
+        let mut restart = false;
         card(ui, "软件更新", |ui| {
             ui.horizontal(|ui| {
                 ui.label(format!("当前版本 {}", ps_core::version()));
-                if ui.button("检查更新").clicked() {
-                    self.check_update();
+                if self.update.busy.is_some() {
+                    ui.spinner();
+                    ui.label(
+                        egui::RichText::new(self.update.busy.unwrap_or("处理中…"))
+                            .small()
+                            .color(MUTED),
+                    );
+                } else if self.update.installed {
+                    if ui.button("立即重启").clicked() {
+                        restart = true;
+                    }
+                } else if self.update.manifest.is_some() {
+                    if ui.button("下载并安装").clicked() {
+                        install = true;
+                    }
+                    if ui.button("重新检查").clicked() {
+                        check = true;
+                    }
+                } else if ui.button("检查更新").clicked() {
+                    check = true;
                 }
             });
             ui.label(
@@ -97,7 +118,43 @@ impl PlotSmithApp {
                     .small()
                     .color(MUTED),
             );
+            if !self.update.message.is_empty() {
+                ui.label(
+                    egui::RichText::new(&self.update.message)
+                        .small()
+                        .color(if self.update.error { DANGER } else { MUTED }),
+                );
+            }
+            if let Some(manifest) = &self.update.manifest {
+                if !manifest.notes.trim().is_empty() {
+                    ui.add_space(4.0);
+                    egui::ScrollArea::vertical()
+                        .max_height(140.0)
+                        .show(ui, |ui| {
+                            ui.label(
+                                egui::RichText::new(manifest.notes.trim())
+                                    .small()
+                                    .color(crate::TEXT),
+                            );
+                        });
+                }
+            }
         });
+        if check {
+            self.check_update();
+        }
+        if install {
+            self.install_update();
+        }
+        if restart {
+            match ps_update::restart_current() {
+                Ok(()) => self.status = "正在重启以应用更新…".into(),
+                Err(err) => {
+                    self.update.error = true;
+                    self.update.message = format!("重启失败：{err}");
+                }
+            }
+        }
     }
 
     /// 关于卡片：版本、快捷键与授权提示。

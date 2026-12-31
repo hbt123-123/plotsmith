@@ -115,6 +115,7 @@ mod tests {
                     true,
                 )],
             }],
+            ..Default::default()
         };
 
         let toolpath = plan(&artwork, &PlanOptions::default());
@@ -174,6 +175,7 @@ mod tests {
         };
         let artwork = Artwork {
             pages: vec![page0, page1],
+            ..Default::default()
         };
         let options = PlanOptions::default();
         let ranges = page_action_ranges(&artwork);
@@ -187,6 +189,7 @@ mod tests {
         for (i, range) in ranges.iter().enumerate() {
             let solo = Artwork {
                 pages: vec![artwork.pages[i].clone()],
+                ..Default::default()
             };
             let solo_len = plan(&solo, &options).actions.len();
             assert_eq!(range.len(), solo_len, "page {i}");
@@ -202,6 +205,7 @@ mod tests {
                 size: Size::new(100.0, 200.0),
                 strokes: vec![Stroke::new(vec![Point::new(10.0, 20.0)], false)],
             }],
+            ..Default::default()
         };
         let mut options = PlanOptions::default();
         options.transform.origin = Origin::BottomRight;

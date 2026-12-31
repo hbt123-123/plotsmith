@@ -4,6 +4,7 @@
 //! `export_png` 使用。支持滚轮以光标为中心缩放、中键/空格拖拽平移、适应页面、1:1 实际尺寸、
 //! 页面边框/边距虚线/工作区域矩形（越界笔画标红）、空移虚线、方向箭头、网格、笔画拾取高亮，
 //! 以及作业模拟回放叠层（已完成实线 / 当前笔尖 / 空移淡虚线 / 未绘制淡灰）。
+//! 快捷键：空格/中键拖拽平移，Enter 切换模拟回放播放/暂停。
 //!
 //! 大文档（笔画数 > 2 万）按视口 AABB 裁剪并限制单帧提交数量；点数过密的笔画在缩小时抽稀。
 
@@ -58,7 +59,7 @@ pub struct CanvasParams<'a> {
 /// 画布交互输出。
 #[derive(Debug, Clone, Copy, Default)]
 pub struct CanvasOutput {
-    /// 空格键轻按（未用于平移）：切换模拟播放/暂停。
+    /// Enter 键轻按（焦点不在输入框）：切换模拟播放/暂停。
     pub toggle_play: bool,
 }
 
@@ -84,7 +85,6 @@ pub struct CanvasState {
     last_page_size: Option<(f32, f32)>,
     /// 当前页各笔画的页面坐标 AABB 缓存（随 artwork_gen/page 重建）。
     bbox_cache: Option<(u64, usize, Vec<Rect>)>,
-    space_pan_gesture: bool,
 }
 
 impl Default for CanvasState {
@@ -104,7 +104,6 @@ impl Default for CanvasState {
             last_key: None,
             last_page_size: None,
             bbox_cache: None,
-            space_pan_gesture: false,
         }
     }
 }
@@ -216,23 +215,15 @@ impl CanvasState {
 
         // 中键或 空格+左键 拖拽平移
         let space_down = ui.input(|i| i.key_down(egui::Key::Space));
-        let primary_down = ui.input(|i| i.pointer.primary_down());
-        if space_down && primary_down {
-            self.space_pan_gesture = true;
-        }
         let pan_drag = response.dragged_by(egui::PointerButton::Middle)
             || (space_down && response.dragged_by(egui::PointerButton::Primary));
         if pan_drag {
             self.pan += response.drag_delta();
             map.pan = self.pan;
         }
-        // 空格轻按（未用于平移、且不在输入框内）→ 切换模拟播放
-        if ui.input(|i| i.key_released(egui::Key::Space)) {
-            if self.space_pan_gesture {
-                self.space_pan_gesture = false;
-            } else if !ui.ctx().wants_keyboard_input() {
-                output.toggle_play = true;
-            }
+        // Enter 轻按（焦点不在输入框内）→ 切换模拟播放，避免与空格+拖拽平移冲突
+        if ui.input(|i| i.key_released(egui::Key::Enter)) && !ui.ctx().wants_keyboard_input() {
+            output.toggle_play = true;
         }
 
         // ---- 页面背景、网格、边框、边距、工作区域 ----
@@ -388,13 +379,11 @@ impl CanvasState {
             }
         }
 
-        // ---- 角标：页面尺寸 / 笔画数 / 缩放 / 抽稀提示 ----
+        // ---- 角标：页面尺寸 / 笔画数 / 缩放（1:1 = 100%）/ 抽稀提示 ----
+        let zoom_pct = self.px_per_mm / ONE_TO_ONE_PX_PER_MM * 100.0;
         let mut badge = format!(
-            "{:.1}×{:.1} mm · {} 笔画 · {:.0}%",
-            size.width,
-            size.height,
-            total_strokes,
-            self.zoom * 100.0
+            "{:.1}×{:.1} mm · {} 笔画 · 缩放 {:.0}%（1:1=100%）",
+            size.width, size.height, total_strokes, zoom_pct
         );
         if truncated {
             badge.push_str(&format!(

@@ -314,6 +314,7 @@ mod tests {
                     Stroke::new(vec![Point::new(50.0, 50.0), Point::new(60.0, 70.0)], true),
                 ],
             }],
+            ..Default::default()
         };
         let options = ps_gcode::PlanOptions {
             feed_rate: 1200,
@@ -432,6 +433,7 @@ mod tests {
                     ],
                 },
             ],
+            ..Default::default()
         };
         let options = ps_gcode::PlanOptions {
             feed_rate: 1200,

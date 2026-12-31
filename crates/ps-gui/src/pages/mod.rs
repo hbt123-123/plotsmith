@@ -16,7 +16,7 @@ use crate::tabs::Tab;
 pub(crate) const TAB_GROUPS: [(&str, &[Tab]); 3] = [
     (
         "文字与表格",
-        &[Tab::Note, Tab::Font, Tab::Template, Tab::Grid],
+        &[Tab::Note, Tab::Font, Tab::Template, Tab::Grid, Tab::Table],
     ),
     (
         "图像矢量化",
@@ -27,7 +27,10 @@ pub(crate) const TAB_GROUPS: [(&str, &[Tab]); 3] = [
 
 /// 该内容类型是否依赖字库（决定是否显示「字库」卡片）。
 pub(crate) fn tab_uses_font(tab: Tab) -> bool {
-    matches!(tab, Tab::Note | Tab::Font | Tab::Template | Tab::Grid)
+    matches!(
+        tab,
+        Tab::Note | Tab::Font | Tab::Template | Tab::Grid | Tab::Table
+    )
 }
 
 /// 统一样式的信息卡片：标题 + 内容，返回内容的返回值。

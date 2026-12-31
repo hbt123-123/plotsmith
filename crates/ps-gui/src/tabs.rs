@@ -1,4 +1,4 @@
-//! 十个处理标签页的界面渲染（参数状态与作业构造已迁入 `ps-app::project`）。
+//! 十一个处理标签页的界面渲染（参数状态与作业构造已迁入 `ps-app::project`）。
 //!
 //! 本文件只保留 egui 控件绘制；数据模型 [`TabState`]（即 `ProjectTabState`）、
 //! [`Tab`]（即 `TabId`）与 [`Job`] 均来自 `ps-app`。
@@ -33,7 +33,15 @@ fn text_input(ui: &mut egui::Ui, text: &mut String) {
 }
 
 /// 绘制当前标签页的参数控件；返回本次是否通过「加载」按钮替换了文件数据。
-pub fn params_ui(tab: Tab, s: &mut TabState, ui: &mut egui::Ui) -> bool {
+///
+/// `font_names` 为已加载字库显示名列表，`global_font` 为当前全局字库名（用于「继承全局」提示）。
+pub fn params_ui(
+    tab: Tab,
+    s: &mut TabState,
+    ui: &mut egui::Ui,
+    font_names: &[String],
+    global_font: &str,
+) -> bool {
     let mut file_loaded = false;
     match tab {
         Tab::Note | Tab::Font => {
@@ -65,7 +73,22 @@ pub fn params_ui(tab: Tab, s: &mut TabState, ui: &mut egui::Ui) -> bool {
             ui.add(egui::Slider::new(&mut s.grid_col_gap, 0.0..=20.0).text("列间隔 mm"));
             ui.add(egui::Slider::new(&mut s.grid_font_size, 20.0..=150.0).text("字号 %"));
         }
-        Tab::Template => template_ui(s, ui),
+        Tab::Table => {
+            file_loaded |= file_ui(s, ui, "表格文档（docx / xlsx / tsv）");
+            ui.label(
+                egui::RichText::new(
+                    "仅抽取红字表格/红字段落（DOCX 精确 FF0000、XLSX 纯红），合并单元格自动识别。",
+                )
+                .small()
+                .weak(),
+            );
+            ui.checkbox(&mut s.table_draw_grid, "绘制表格线");
+            ui.add(egui::Slider::new(&mut s.table_cell_gap, 0.0..=10.0).text("单元格间距 mm"));
+            ui.add(egui::Slider::new(&mut s.table_font_size, 20.0..=150.0).text("字号 %"));
+            ui.add(egui::Slider::new(&mut s.table_line_height, 0.5..=3.0).text("行高倍率"));
+            align_ui(ui, &mut s.table_align);
+        }
+        Tab::Template => template_ui(s, ui, font_names, global_font),
         Tab::Edge => {
             file_loaded |= file_ui(s, ui, "图像文件（png/jpg/bmp/gif/tif/webp）");
             ui.add(egui::Slider::new(&mut s.edge.threshold, 0.0..=1.0).text("二值化阈值"));
@@ -85,7 +108,7 @@ pub fn params_ui(tab: Tab, s: &mut TabState, ui: &mut egui::Ui) -> bool {
         }
         Tab::Squiggle => {
             file_loaded |= file_ui(s, ui, "图像文件（png/jpg/bmp/gif/tif/webp）");
-            ui.add(egui::Slider::new(&mut s.squiggle.lines_per_mm, 0.5..=10.0).text("每毫米行数"));
+            ui.add(egui::Slider::new(&mut s.squiggle.lines_per_mm, 0.1..=10.0).text("每毫米行数"));
             ui.add(egui::Slider::new(&mut s.squiggle.strength, 0.0..=20.0).text("弯曲强度 px"));
             ui.add(egui::Slider::new(&mut s.squiggle.detail, 0.5..=8.0).text("水平细节 px"));
             ui.add(egui::Slider::new(&mut s.squiggle.smooth, 1.0..=300.0).text("亮度平滑 px"));
@@ -95,8 +118,8 @@ pub fn params_ui(tab: Tab, s: &mut TabState, ui: &mut egui::Ui) -> bool {
         }
         Tab::Lines => {
             file_loaded |= file_ui(s, ui, "图像文件（png/jpg/bmp/gif/tif/webp）");
-            // tool_size 语义是笔尖直径（mm），扫描行距 = PX_PER_MM / tool_size
-            ui.add(egui::Slider::new(&mut s.lines.tool_size, 0.5..=10.0).text("笔尖直径 mm"));
+            // 扫描行距 = PX_PER_MM / tool_size；tool_size 即每毫米扫描线数
+            ui.add(egui::Slider::new(&mut s.lines.tool_size, 0.1..=10.0).text("每毫米行数"));
             ui.add(egui::Slider::new(&mut s.lines.gray_threshold, 0..=255).text("灰度阈值"));
             ui.horizontal(|ui| {
                 ui.label("扫描方向");
@@ -156,7 +179,7 @@ fn file_ui(s: &mut TabState, ui: &mut egui::Ui, accept: &str) -> bool {
     loaded
 }
 
-fn template_ui(s: &mut TabState, ui: &mut egui::Ui) {
+fn template_ui(s: &mut TabState, ui: &mut egui::Ui, font_names: &[String], global_font: &str) {
     ui.horizontal(|ui| {
         ui.label("纸张");
         if ui.button("A4").clicked() {
@@ -211,9 +234,50 @@ fn template_ui(s: &mut TabState, ui: &mut egui::Ui) {
             .hint_text("文本框内容"),
     );
     ui.horizontal(|ui| {
+        ui.label("字体");
+        let inherit_label = if global_font.is_empty() {
+            "继承全局（未选择字库）".to_string()
+        } else {
+            format!("继承全局（{global_font}）")
+        };
+        let selected_text = item
+            .font
+            .clone()
+            .filter(|f| !f.trim().is_empty())
+            .unwrap_or_else(|| inherit_label.clone());
+        egui::ComboBox::from_id_salt("tpl_item_font")
+            .selected_text(selected_text)
+            .width(190.0)
+            .show_ui(ui, |ui| {
+                if ui
+                    .selectable_value(&mut item.font, None, inherit_label)
+                    .clicked()
+                {
+                    item.font = None;
+                }
+                for name in font_names {
+                    ui.selectable_value(&mut item.font, Some(name.clone()), name);
+                }
+            })
+            .response
+            .on_hover_text(
+                "为空时继承全局字库（项目保存的 selected_font），也可为此文本框单独指定字库",
+            );
+    });
+    ui.horizontal(|ui| {
         ui.label("位置");
-        ui.add(egui::DragValue::new(&mut item.x).speed(1.0).prefix("x "));
-        ui.add(egui::DragValue::new(&mut item.y).speed(1.0).prefix("y "));
+        ui.add(
+            egui::DragValue::new(&mut item.x)
+                .speed(1.0)
+                .suffix(" mm")
+                .prefix("x "),
+        );
+        ui.add(
+            egui::DragValue::new(&mut item.y)
+                .speed(1.0)
+                .suffix(" mm")
+                .prefix("y "),
+        );
     });
     ui.horizontal(|ui| {
         ui.label("尺寸");
@@ -221,16 +285,19 @@ fn template_ui(s: &mut TabState, ui: &mut egui::Ui) {
             egui::DragValue::new(&mut item.w)
                 .speed(1.0)
                 .range(1.0..=1000.0)
+                .suffix(" mm")
                 .prefix("宽 "),
         );
         ui.add(
             egui::DragValue::new(&mut item.h)
                 .speed(1.0)
                 .range(1.0..=1000.0)
+                .suffix(" mm")
                 .prefix("高 "),
         );
     });
     ui.add(egui::Slider::new(&mut item.font_size, 10.0..=150.0).text("字号 %"));
+    ui.add(egui::Slider::new(&mut item.letter_spacing, -1.0..=8.0).text("字间距 mm"));
     ui.add(egui::Slider::new(&mut item.line_height, 0.2..=4.0).text("行高"));
     align_ui(ui, &mut item.align);
     ui.horizontal(|ui| {
@@ -247,11 +314,13 @@ fn template_ui(s: &mut TabState, ui: &mut egui::Ui) {
         ui.add(
             egui::DragValue::new(&mut item.indent.left)
                 .speed(0.5)
+                .suffix(" mm")
                 .prefix("左 "),
         );
         ui.add(
             egui::DragValue::new(&mut item.indent.right)
                 .speed(0.5)
+                .suffix(" mm")
                 .prefix("右 "),
         );
     });

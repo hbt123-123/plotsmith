@@ -71,8 +71,8 @@ struct UpdateUi {
     manifest: Option<UpdateManifest>,
     /// 状态与结果文本。
     message: String,
-    /// 是否显示更新窗口。
-    open: bool,
+    /// 结果是否为错误（用于着色）。
+    error: bool,
     /// 是否已安装完成（此时提示重启）。
     installed: bool,
 }
@@ -94,6 +94,13 @@ impl PendingAction {
             PendingAction::Close => "关闭窗口",
         }
     }
+}
+
+/// 待确认覆盖的导出目标。
+#[derive(Debug, Clone)]
+enum PendingExport {
+    Gcode(PathBuf),
+    Png(PathBuf),
 }
 
 /// 后台项目文件任务（打开 / 保存 / 自动保存 / 启动检查自动保存）的结果。
@@ -122,12 +129,13 @@ enum ProjectIoOutcome {
 
 /// 后台字库扫描结果。
 enum FontScanOutcome {
-    /// 启动探测：按候选顺序找到的首个非空字库目录（路径 + 字库集合）。
-    Startup(Option<(PathBuf, ps_app::FontLibrary)>),
+    /// 启动探测：按候选顺序找到的首个非空字库目录（路径 + 字库集合 + 跳过/失败提示）。
+    Startup(Option<(PathBuf, ps_app::FontLibrary)>, Vec<String>),
     /// 用户选择的字库目录扫描结果。
     Picked {
         dir: PathBuf,
         result: std::result::Result<ps_app::FontLibrary, String>,
+        notes: Vec<String>,
     },
 }
 
@@ -224,21 +232,55 @@ fn is_io_failure(message: &str) -> bool {
     message.contains("传输错误")
 }
 
-/// 启动桌面应用。
-pub fn run() -> Result<(), Box<dyn std::error::Error>> {
-    let options = eframe::NativeOptions {
+fn native_options(renderer: eframe::Renderer) -> eframe::NativeOptions {
+    eframe::NativeOptions {
+        renderer,
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1360.0, 880.0])
-            .with_min_inner_size([1040.0, 640.0])
+            .with_inner_size([1280.0, 800.0])
+            .with_min_inner_size([1024.0, 640.0])
+            // 启动即最大化：高 DPI/远程桌面下自动按显示器工作区收缩，避免窗口超出屏幕
+            .with_maximized(true)
             .with_title("PlotSmith · 书写工作台"),
         ..Default::default()
-    };
-    eframe::run_native(
+    }
+}
+
+/// 启动桌面应用：优先 OpenGL（glow），失败时自动尝试 wgpu（Direct3D）备用后端。
+pub fn run() -> Result<(), Box<dyn std::error::Error>> {
+    let glow = eframe::run_native(
         "PlotSmith",
-        options,
+        native_options(eframe::Renderer::Glow),
         Box::new(|cc| Ok(Box::new(PlotSmithApp::new(cc)))),
-    )?;
-    Ok(())
+    );
+    match glow {
+        Ok(()) => Ok(()),
+        Err(glow_err) => {
+            let glow_msg = glow_err.to_string();
+            let lower = glow_msg.to_ascii_lowercase();
+            let gl_related = lower.contains("opengl")
+                || lower.contains("glow")
+                || lower.contains("glutin")
+                || lower.contains("glx")
+                || lower.contains("wgl");
+            if gl_related {
+                match eframe::run_native(
+                    "PlotSmith",
+                    native_options(eframe::Renderer::Wgpu),
+                    Box::new(|cc| Ok(Box::new(PlotSmithApp::new(cc)))),
+                ) {
+                    Ok(()) => return Ok(()),
+                    Err(wgpu_err) => {
+                        return Err(Box::new(std::io::Error::other(format!(
+                            "图形渲染初始化失败：当前环境不支持 OpenGL 2.0，wgpu/Direct3D 备用后端也不可用。\n原始错误：{glow_msg}；{wgpu_err}\n\n可尝试：\n1) 更新显卡驱动；\n2) 远程桌面 / 虚拟机安装 Mesa3D llvmpipe 软件渲染（将 opengl32.dll、libgallium_wgl.dll、dxil.dll 放到程序目录并设置环境变量 GALLIUM_DRIVER=llvmpipe）；\n3) 改用命令行 plotsmith 完成排版、预览与导出（无需图形界面）。"
+                        ))));
+                    }
+                }
+            }
+            Err(Box::new(std::io::Error::other(format!(
+                "图形界面启动失败：{glow_msg}"
+            ))))
+        }
+    }
 }
 
 /// 深色靛蓝主题。
@@ -351,6 +393,10 @@ struct PlotSmithApp {
     serial_firmware: Option<Firmware>,
     /// 当前后台设备任务的中文描述（连接中 / 断开中 / 下发中…），空闲为 None。
     device_activity: Option<&'static str>,
+    /// 设备命令成功后的中文摘要（如“写入机器设置”）。
+    device_done_note: Option<String>,
+    /// 等待用户确认覆盖的导出目标。
+    pending_export: Option<PendingExport>,
     /// 已连接设备的固件横幅（固件 + 版本）。
     device_banner: Option<String>,
     /// 当前作业的安全预检结果（缓存，随工作区/结果变化刷新）。
@@ -510,16 +556,20 @@ impl PlotSmithApp {
         // 字库扫描与解析可能很耗时（真实字库数百 MB），放到后台线程避免阻塞 UI
         let (font_tx, font_rx) = tokio::sync::oneshot::channel();
         rt.spawn_blocking(move || {
+            let mut notes = Vec::new();
             let found = font_candidates.into_iter().find_map(|path| {
                 if !path.is_dir() {
                     return None;
                 }
-                match ps_app::scan_font_dir(&path) {
-                    Ok(library) if !library.is_empty() => Some((path, library)),
+                match ps_app::scan_font_dir_reporting(&path) {
+                    Ok((library, skipped)) if !library.is_empty() => {
+                        notes.extend(skipped);
+                        Some((path, library))
+                    }
                     _ => None,
                 }
             });
-            let _ = font_tx.send(FontScanOutcome::Startup(found));
+            let _ = font_tx.send(FontScanOutcome::Startup(found, notes));
         });
         let initial_workspace = app.workspace.clone();
         let (ports_tx, ports_rx) = tokio::sync::oneshot::channel();
@@ -558,6 +608,8 @@ impl PlotSmithApp {
             serial_baud,
             serial_firmware: None,
             device_activity: None,
+            device_done_note: None,
+            pending_export: None,
             device_banner: None,
             validation: None,
             validation_dirty: true,
@@ -678,10 +730,23 @@ impl PlotSmithApp {
         self.font_scan_rx = Some(rx);
         self.font_guide_error = None;
         self.status = format!("正在扫描字库目录：{}…", dir.display());
-        self.rt.spawn_blocking(move || {
-            let result = ps_app::scan_font_dir(&dir).map_err(|e| e.to_string());
-            let _ = tx.send(FontScanOutcome::Picked { dir, result });
-        });
+        self.rt
+            .spawn_blocking(move || match ps_app::scan_font_dir_reporting(&dir) {
+                Ok((library, notes)) => {
+                    let _ = tx.send(FontScanOutcome::Picked {
+                        dir,
+                        result: Ok(library),
+                        notes,
+                    });
+                }
+                Err(e) => {
+                    let _ = tx.send(FontScanOutcome::Picked {
+                        dir,
+                        result: Err(e.to_string()),
+                        notes: Vec::new(),
+                    });
+                }
+            });
     }
 
     /// 取回后台字库扫描结果（启动探测 / 用户选择目录）。
@@ -699,9 +764,11 @@ impl PlotSmithApp {
             Ok(Some(outcome)) => {
                 self.font_scan_rx = None;
                 match outcome {
-                    FontScanOutcome::Startup(found) => self.finish_startup_fonts(found),
-                    FontScanOutcome::Picked { dir, result } => {
-                        self.finish_picked_font_dir(dir, result)
+                    FontScanOutcome::Startup(found, notes) => {
+                        self.finish_startup_fonts(found, notes)
+                    }
+                    FontScanOutcome::Picked { dir, result, notes } => {
+                        self.finish_picked_font_dir(dir, result, notes)
                     }
                 }
             }
@@ -719,7 +786,11 @@ impl PlotSmithApp {
         }
     }
 
-    fn finish_startup_fonts(&mut self, found: Option<(PathBuf, ps_app::FontLibrary)>) {
+    fn finish_startup_fonts(
+        &mut self,
+        found: Option<(PathBuf, ps_app::FontLibrary)>,
+        notes: Vec<String>,
+    ) {
         match found {
             Some((path, library)) => {
                 let n = library.len();
@@ -728,8 +799,30 @@ impl PlotSmithApp {
                 self.font_guide_error = None;
                 self.font_guide_open = false;
                 self.select_default_font();
-                self.status = format!("就绪：已加载 {n} 个字库，固件 {}", self.firmware.as_str());
+                let mut status =
+                    format!("就绪：已加载 {n} 个字库，固件 {}", self.firmware.as_str());
+                if !notes.is_empty() {
+                    status.push_str(&format!(
+                        "（跳过 {} 个：{}）",
+                        notes.len(),
+                        notes.join("；")
+                    ));
+                }
+                self.status = status;
                 self.push_log(format!("[字库] 已加载 {n} 个字库（{}）", path.display()));
+                for note in notes {
+                    self.push_log(format!("[字库] {note}"));
+                }
+                // 启动时自动选中默认字库不应让初始空项目变成“有未保存修改”
+                if self.project_path.is_none()
+                    && self.recovery.is_none()
+                    && self.confirm_action.is_none()
+                {
+                    let light = self.snapshot_light();
+                    self.saved_light = Some(light.clone());
+                    self.last_light = light;
+                    self.dirty = false;
+                }
             }
             None => {
                 self.font_guide_open = true;
@@ -747,6 +840,7 @@ impl PlotSmithApp {
         &mut self,
         dir: PathBuf,
         result: std::result::Result<ps_app::FontLibrary, String>,
+        notes: Vec<String>,
     ) {
         match result {
             Ok(library) => {
@@ -767,8 +861,28 @@ impl PlotSmithApp {
                     self.push_log(format!("[字库] 记住字库目录失败：{e}"));
                 }
                 self.select_default_font();
-                self.status = format!("已加载 {n} 个字库：{}", dir.display());
+                let mut status = format!("已加载 {n} 个字库：{}", dir.display());
+                if !notes.is_empty() {
+                    status.push_str(&format!(
+                        "（跳过 {} 个：{}）",
+                        notes.len(),
+                        notes.join("；")
+                    ));
+                }
+                self.status = status;
                 self.push_log(format!("[字库] 已加载 {n} 个字库（{}）", dir.display()));
+                for note in notes {
+                    self.push_log(format!("[字库] {note}"));
+                }
+                if self.project_path.is_none()
+                    && self.recovery.is_none()
+                    && self.confirm_action.is_none()
+                    && !self.dirty
+                {
+                    let light = self.snapshot_light();
+                    self.saved_light = Some(light.clone());
+                    self.last_light = light;
+                }
                 self.validation_dirty = true;
                 self.refresh_preview();
             }
@@ -894,6 +1008,7 @@ impl PlotSmithApp {
     /// 组装当前标签页的排版任务快照。
     fn current_job(&mut self) -> Result<ProcessJob, &'static str> {
         self.select_font();
+        self.app.font_fallback = self.font_fallback;
         match self.tabs.job(self.tab, self.font_fallback) {
             Job::Layout(params, input) => Ok(self.app.process_job(input, params)),
             Job::Template(tpl) => Ok(self.app.template_job(tpl)),
@@ -1128,8 +1243,86 @@ impl PlotSmithApp {
         self.page_stats = Some((self.artwork_gen, stats));
     }
 
+    /// 项目名（用于默认导出目录）。
+    fn project_stem(&self) -> String {
+        self.project_path
+            .as_ref()
+            .and_then(|p| p.file_stem())
+            .and_then(|s| s.to_str())
+            .map(str::to_string)
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "未命名".to_string())
+    }
+
+    /// 默认导出目录：已保存项目用 .psm 同级目录；否则用「文档/PlotSmith/项目名」。
+    pub(crate) fn default_export_dir(&self) -> PathBuf {
+        if let Some(parent) = self.project_path.as_ref().and_then(|p| p.parent()) {
+            if !parent.as_os_str().is_empty() {
+                return parent.to_path_buf();
+            }
+        }
+        let base = std::env::var_os("USERPROFILE")
+            .map(PathBuf::from)
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(|p| p.join("Documents"))
+            .or_else(|| {
+                std::env::var_os("HOME")
+                    .map(PathBuf::from)
+                    .map(|p| p.join("Documents"))
+            })
+            .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+        base.join("PlotSmith").join(self.project_stem())
+    }
+
+    /// 解析导出路径：相对路径落到默认导出目录，返回绝对路径。
+    pub(crate) fn resolve_export_path(&self, raw: &str, default_name: &str) -> PathBuf {
+        let trimmed = raw.trim();
+        let candidate = if trimmed.is_empty() {
+            PathBuf::from(default_name)
+        } else {
+            PathBuf::from(trimmed)
+        };
+        let joined = if candidate.is_absolute() {
+            candidate
+        } else {
+            self.default_export_dir().join(candidate)
+        };
+        std::path::absolute(&joined).unwrap_or(joined)
+    }
+
+    pub(crate) fn resolved_gcode_path(&self) -> PathBuf {
+        self.resolve_export_path(&self.gcode_path, "output.gcode")
+    }
+
+    pub(crate) fn resolved_png_path(&self) -> PathBuf {
+        self.resolve_export_path(&self.png_path, "preview.png")
+    }
+
     /// 提交后台导出 G-code（并写入输出路径）。
     fn start_export_gcode(&mut self) {
+        if self.gcode_export_id.is_some() {
+            self.status = "正在导出 G-code…".into();
+            return;
+        }
+        let path = self.resolved_gcode_path();
+        self.begin_export_gcode(path);
+    }
+
+    /// 「导出 G-code」按钮：目标已存在时先确认覆盖。
+    pub(crate) fn request_export_gcode(&mut self) {
+        if self.gcode_export_id.is_some() {
+            self.status = "正在导出 G-code…".into();
+            return;
+        }
+        let path = self.resolved_gcode_path();
+        if path.exists() {
+            self.pending_export = Some(PendingExport::Gcode(path));
+            return;
+        }
+        self.begin_export_gcode(path);
+    }
+
+    fn begin_export_gcode(&mut self, path: PathBuf) {
         if self.gcode_export_id.is_some() {
             self.status = "正在导出 G-code…".into();
             return;
@@ -1144,15 +1337,37 @@ impl PlotSmithApp {
                 return;
             }
         };
-        let path = PathBuf::from(&self.gcode_path);
+        if let Some(parent) = path.parent() {
+            if let Err(e) = std::fs::create_dir_all(parent) {
+                self.status = format!("导出失败：无法创建目录 {}：{e}", parent.display());
+                return;
+            }
+        }
         // 旧动作序列立即失效，导出完成前不得下发旧作业
         self.app.invalidate_toolpath();
-        self.status = "正在导出 G-code…".into();
+        self.status = format!("正在导出 G-code → {}…", path.display());
         self.gcode_export_id = Some(self.worker.submit_gcode(job, path));
     }
 
-    /// 提交后台导出 PNG（当前预览结果首页）。
-    fn export_png(&mut self) {
+    /// 「导出 PNG」按钮：目标已存在时先确认覆盖。
+    pub(crate) fn request_export_png(&mut self) {
+        if self.png_export_id.is_some() {
+            self.status = "正在导出 PNG…".into();
+            return;
+        }
+        if self.preview_pending {
+            self.status = "预览处理中，请稍候…".into();
+            return;
+        }
+        let path = self.resolved_png_path();
+        if path.exists() {
+            self.pending_export = Some(PendingExport::Png(path));
+            return;
+        }
+        self.begin_export_png(path);
+    }
+
+    fn begin_export_png(&mut self, path: PathBuf) {
         if self.png_export_id.is_some() {
             self.status = "正在导出 PNG…".into();
             return;
@@ -1165,9 +1380,67 @@ impl PlotSmithApp {
             self.status = "尚无处理结果，请先预览".into();
             return;
         };
-        let path = PathBuf::from(&self.png_path);
-        self.status = "正在导出 PNG…".into();
-        self.png_export_id = Some(self.worker.submit_png(art, path, 1200, 1600));
+        if let Some(parent) = path.parent() {
+            if let Err(e) = std::fs::create_dir_all(parent) {
+                self.status = format!("导出失败：无法创建目录 {}：{e}", parent.display());
+                return;
+            }
+        }
+        let page_index = self.preview_page.min(art.pages.len().saturating_sub(1));
+        self.status = format!(
+            "正在导出 PNG（第 {}/{} 页）→ {}…",
+            page_index + 1,
+            art.pages.len(),
+            path.display()
+        );
+        self.png_export_id = Some(
+            self.worker
+                .submit_png_page(art, page_index, path, 1200, 1600),
+        );
+    }
+
+    /// 导出覆盖确认弹窗。
+    fn export_confirm_modal(&mut self, ctx: &egui::Context) {
+        let Some(pending) = self.pending_export.clone() else {
+            return;
+        };
+        let path = match &pending {
+            PendingExport::Gcode(p) | PendingExport::Png(p) => p.clone(),
+        };
+        let mut overwrite = false;
+        let mut cancel = false;
+        egui::Window::new("覆盖已有文件？")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                ui.label("目标文件已存在，继续导出将覆盖原文件：");
+                ui.label(
+                    egui::RichText::new(path.display().to_string())
+                        .monospace()
+                        .small(),
+                );
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui.button("覆盖").clicked() {
+                        overwrite = true;
+                    }
+                    if ui.button("取消").clicked() {
+                        cancel = true;
+                    }
+                });
+            });
+        if overwrite {
+            self.pending_export = None;
+            match pending {
+                PendingExport::Gcode(p) => self.begin_export_gcode(p),
+                PendingExport::Png(p) => self.begin_export_png(p),
+            }
+        } else if cancel {
+            self.pending_export = None;
+            self.status = "已取消导出".into();
+        }
     }
 
     fn handle_drops(&mut self, ctx: &egui::Context) {
@@ -1258,6 +1531,7 @@ impl PlotSmithApp {
         self.page = Page::Compose;
         self.tabs = project.tabs;
         self.font_fallback = project.font_fallback;
+        self.app.font_fallback = self.font_fallback;
         self.firmware = project.firmware;
         self.app.workspace = project.workspace;
         let mut font_applied = false;
@@ -1846,6 +2120,7 @@ impl PlotSmithApp {
         self.device_rx = Some(rx);
         self.device_cancel = None;
         self.device_activity = Some("连接中");
+        self.device_done_note = None;
         self.device_banner = None;
         self.status = "连接中…".into();
         self.rt.spawn(async move {
@@ -1905,6 +2180,7 @@ impl PlotSmithApp {
         self.device_rx = Some(rx);
         self.device_cancel = None;
         self.device_activity = Some("断开中");
+        self.device_done_note = None;
         self.rt.spawn(async move {
             let payload: DeviceTask = match session.disconnect().await {
                 Ok(()) => (None, Ok(DeviceOutcome::Disconnected)),
@@ -1933,6 +2209,18 @@ impl PlotSmithApp {
             DeviceCommand::SendRaw(_) => "发送命令中",
             DeviceCommand::SendJob(_) => "下发中",
         });
+        self.device_done_note = if matches!(&command, DeviceCommand::ApplySettings) {
+            let p = &self.app.workspace.profile;
+            Some(format!(
+                "机器设置已写入：笔抬起位置 {} / 落下位置 {}（{}，笔控 {}）",
+                p.pen_up_pos,
+                p.pen_down_pos,
+                firmware_label(p.firmware),
+                pen_mode_label(p.pen_mode)
+            ))
+        } else {
+            None
+        };
         if matches!(&command, DeviceCommand::SendJob(_)) {
             self.app.state = SessionState::Sending;
             self.status = "下发中…".into();
@@ -2017,6 +2305,7 @@ impl PlotSmithApp {
                 self.device_cancel = None;
                 self.device_activity = None;
                 self.send_progress = None;
+                let done_note = self.device_done_note.take();
                 // 连接成功时把会话（含自动识别出的固件与重建档案）同步回工作区；
                 // 普通命令结束只归还会话，不覆盖用户期间编辑的机器档案。
                 let connected_profile = match &outcome {
@@ -2060,7 +2349,11 @@ impl PlotSmithApp {
                         self.status = "已断开".into();
                     }
                     Ok(DeviceOutcome::Done) => {
-                        self.status = "设备操作完成".into();
+                        let msg = done_note.unwrap_or_else(|| "设备操作完成".into());
+                        self.status = msg.clone();
+                        if msg.starts_with("机器设置已写入") {
+                            self.push_log(format!("[信息] {msg}"));
+                        }
                     }
                     Ok(DeviceOutcome::Job(outcome)) => {
                         self.app.state = if outcome == JobOutcome::Completed {
@@ -2095,6 +2388,7 @@ impl PlotSmithApp {
                         } else {
                             self.connected = false;
                             self.status = format!("连接失败：{e}");
+                            self.push_log(format!("[连接失败] {e}"));
                         }
                     }
                 }
@@ -2383,23 +2677,26 @@ impl eframe::App for PlotSmithApp {
         self.recovery_modal(ctx);
         self.font_guide_modal(ctx);
         self.confirm_action_modal(ctx);
+        self.export_confirm_modal(ctx);
         self.poll_update(ctx);
-        self.update_window(ctx);
     }
 }
 
 impl PlotSmithApp {
-    /// 打开更新窗口并后台检查新版本。
+    /// 后台检查新版本（结果在设置页内联展示，不弹模态窗口、不阻塞主界面）。
     fn check_update(&mut self) {
         let (tx, rx) = std::sync::mpsc::channel();
         self.update.rx = Some(rx);
-        self.update.busy = Some("正在检查…");
+        self.update.busy = Some("正在检查更新…");
         self.update.manifest = None;
         self.update.installed = false;
-        self.update.open = true;
-        self.update.message = format!("当前版本 {}，正在检查更新…", ps_core::version());
+        self.update.error = false;
+        self.update.message = "正在检查更新（最长等待 10 秒）…".into();
+        let current = ps_core::version();
         std::thread::spawn(move || {
-            let result = ps_update::Updater::new().check().map_err(|e| e.to_string());
+            let result = ps_update::Updater::new()
+                .check()
+                .map_err(|e| ps_update::friendly_error(&e, current));
             let _ = tx.send(UpdateEvent::Checked(result));
         });
     }
@@ -2411,12 +2708,14 @@ impl PlotSmithApp {
         };
         let (tx, rx) = std::sync::mpsc::channel();
         self.update.rx = Some(rx);
-        self.update.busy = Some("正在下载…");
+        self.update.busy = Some("正在下载并安装…");
+        self.update.error = false;
         self.update.message = format!("正在下载 {}…", manifest.version);
+        let current = ps_core::version();
         std::thread::spawn(move || {
             let result = ps_update::Updater::new()
                 .install(&manifest)
-                .map_err(|e| e.to_string());
+                .map_err(|e| ps_update::friendly_error(&e, current));
             let _ = tx.send(UpdateEvent::Installed(result));
         });
     }
@@ -2434,6 +2733,7 @@ impl PlotSmithApp {
             self.update.busy = None;
             match event {
                 UpdateEvent::Checked(Ok(Some(manifest))) => {
+                    self.update.error = false;
                     self.update.message = format!(
                         "发现新版本 {}（当前 {}）。",
                         manifest.version,
@@ -2442,18 +2742,22 @@ impl PlotSmithApp {
                     self.update.manifest = Some(manifest);
                 }
                 UpdateEvent::Checked(Ok(None)) => {
+                    self.update.error = false;
                     self.update.message = format!("已是最新版本（{}）。", ps_core::version());
                     self.update.manifest = None;
                 }
                 UpdateEvent::Checked(Err(err)) => {
+                    self.update.error = true;
                     self.update.message = format!("检查更新失败：{err}");
                 }
                 UpdateEvent::Installed(Ok(outcome)) => {
+                    self.update.error = false;
                     self.update.installed = true;
                     self.update.manifest = None;
                     self.update.message = format!("已安装 {}，重启后生效。", outcome.version);
                 }
                 UpdateEvent::Installed(Err(err)) => {
+                    self.update.error = true;
                     self.update.message = format!("安装失败：{err}");
                 }
             }
@@ -2461,80 +2765,6 @@ impl PlotSmithApp {
         if self.update.rx.is_some() {
             ctx.request_repaint_after(Duration::from_millis(120));
         }
-    }
-
-    /// 更新窗口：显示版本、更新说明与「下载并安装 / 立即重启」。
-    fn update_window(&mut self, ctx: &egui::Context) {
-        if !self.update.open {
-            return;
-        }
-        let mut open = true;
-        let mut install = false;
-        let mut recheck = false;
-        let mut restart = false;
-        let mut close = false;
-        let endpoint = ps_update::Updater::new().endpoint().to_string();
-        egui::Window::new("软件更新")
-            .collapsible(false)
-            .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
-            .show(ctx, |ui| {
-                ui.set_min_width(420.0);
-                ui.label(format!("当前版本：{}", ps_core::version()));
-                ui.label(
-                    egui::RichText::new(format!("更新源：{endpoint}"))
-                        .small()
-                        .weak(),
-                );
-                ui.separator();
-                ui.label(self.update.message.as_str());
-                if let Some(manifest) = &self.update.manifest {
-                    if !manifest.notes.trim().is_empty() {
-                        ui.add_space(4.0);
-                        egui::ScrollArea::vertical()
-                            .max_height(150.0)
-                            .show(ui, |ui| {
-                                ui.label(egui::RichText::new(manifest.notes.trim()).small());
-                            });
-                    }
-                }
-                ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    if let Some(label) = self.update.busy {
-                        ui.spinner();
-                        ui.label(egui::RichText::new(label).small());
-                    } else if self.update.installed {
-                        if ui.button("立即重启").clicked() {
-                            restart = true;
-                        }
-                    } else if self.update.manifest.is_some() {
-                        if ui.button("下载并安装").clicked() {
-                            install = true;
-                        }
-                    } else if ui.button("重新检查").clicked() {
-                        recheck = true;
-                    }
-                    if ui.button("关闭").clicked() {
-                        close = true;
-                    }
-                });
-            });
-        if install {
-            self.install_update();
-        }
-        if recheck {
-            self.check_update();
-        }
-        if restart {
-            match ps_update::restart_current() {
-                Ok(()) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
-                Err(err) => self.update.message = format!("重启失败：{err}"),
-            }
-        }
-        if close {
-            open = false;
-        }
-        self.update.open = open;
     }
 }
 

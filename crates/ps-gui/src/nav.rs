@@ -58,7 +58,7 @@ fn nav_item(ui: &mut egui::Ui, selected: bool, marker: &str, title: &str) -> egu
         text.color(TEXT)
     };
     let fill = if selected {
-        ACCENT.linear_multiply(0.30)
+        egui::Color32::from_rgb(52, 68, 156)
     } else {
         egui::Color32::TRANSPARENT
     };
@@ -233,10 +233,12 @@ impl PlotSmithApp {
         }
         let recent = self.recent.clone();
         let mut chosen: Option<std::path::PathBuf> = None;
+        let mut clear_recent = false;
         egui::ComboBox::from_id_salt("recent_projects")
             .selected_text("最近打开")
             .width(88.0)
             .show_ui(ui, |ui| {
+                ui.set_min_width(420.0);
                 if recent.is_empty() {
                     ui.label(egui::RichText::new("（暂无最近项目）").weak());
                 }
@@ -247,13 +249,27 @@ impl PlotSmithApp {
                         .map(str::to_string)
                         .unwrap_or_else(|| path.display().to_string());
                     let item = ui
-                        .selectable_label(false, &label)
+                        .selectable_label(
+                            false,
+                            format!("{label}  —  {}", path.parent().unwrap_or(path).display()),
+                        )
                         .on_hover_text(path.display().to_string());
                     if item.clicked() {
                         chosen = Some(path.clone());
                     }
                 }
+                if !recent.is_empty() {
+                    ui.separator();
+                    if ui.button("清除最近记录").clicked() {
+                        clear_recent = true;
+                    }
+                }
             });
+        if clear_recent {
+            self.project_service.clear_recent();
+            self.recent.clear();
+            self.status = "已清除最近打开记录".into();
+        }
         if let Some(path) = chosen {
             self.request_open_recent(path);
         }

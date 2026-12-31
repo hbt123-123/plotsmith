@@ -283,6 +283,7 @@ mod tests {
     fn thumbnail_has_requested_size() {
         let artwork = Artwork {
             pages: vec![line_page()],
+            ..Default::default()
         };
         let thumb = render_thumbnail(&artwork, 64);
         assert_eq!(thumb.len(), 64 * 64 * 4);

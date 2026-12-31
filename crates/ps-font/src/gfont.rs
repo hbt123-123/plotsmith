@@ -714,7 +714,22 @@ impl FontLibrary {
         let mut errors = Vec::new();
         for path in paths {
             match Gfont::load(&path) {
-                Ok(font) => fonts.push(font),
+                Ok(font) => {
+                    // 0 字形字库不参与排版，加载时过滤并明确提示（避免静默选中导致整页空白）
+                    if font.glyph_count() == 0 {
+                        let label = if font.title.trim().is_empty() {
+                            path.file_name()
+                                .and_then(|s| s.to_str())
+                                .unwrap_or("字库")
+                                .to_string()
+                        } else {
+                            font.title.clone()
+                        };
+                        errors.push((path, format!("{label}：0 字形，已跳过")));
+                    } else {
+                        fonts.push(font);
+                    }
+                }
                 Err(err) => errors.push((path, err.to_string())),
             }
         }
@@ -781,8 +796,15 @@ mod tests {
             return;
         };
         let (lib, errors) = FontLibrary::scan_dir_reporting(&dir).unwrap();
-        assert!(errors.is_empty(), "解析失败: {errors:?}");
-        assert!(lib.len() >= 13);
+        // 0 字形的 鬼文 会被过滤并给出提示，而不是静默加载
+        assert!(
+            errors
+                .iter()
+                .any(|(_, e)| e.contains("鬼文") && e.contains("0 字形")),
+            "应提示跳过 0 字形字库: {errors:?}"
+        );
+        assert!(lib.len() >= 12, "可用字库数量不足: {}", lib.len());
+        assert!(lib.find("鬼文").is_none(), "0 字形字库应被过滤");
         let ghost = lib.find("鬼").expect("应包含 鬼.gfont");
         assert_eq!(ghost.version, 5);
         assert_eq!(ghost.title, "鬼");

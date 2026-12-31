@@ -7,6 +7,8 @@ use ps_core::{Artwork, Error, GridParams, Page, Point, Result, Size, Stroke};
 use ps_font::metrics::place_glyph;
 use ps_font::Gfont;
 
+use crate::text::{is_fullwidth_punctuation, FallbackPolicy};
+
 /// 行信息：全局行号、本格行消费字符数、起始字符下标。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GridLine {
@@ -29,6 +31,16 @@ pub fn layout_grid(
     params: &GridParams,
     font: &Gfont,
 ) -> Result<(Artwork, Vec<GridLine>)> {
+    layout_grid_with(text, params, &[font], FallbackPolicy::None)
+}
+
+/// 格子排版（多字库回退版）：主字库优先，其余字库按策略回退。
+pub fn layout_grid_with(
+    text: &str,
+    params: &GridParams,
+    fonts: &[&Gfont],
+    policy: FallbackPolicy,
+) -> Result<(Artwork, Vec<GridLine>)> {
     let template = &params.page;
     let content = template.content_size();
     let rows = params.rows.max(1) as usize;
@@ -36,7 +48,10 @@ pub fn layout_grid(
     if content.width <= 0.0 || content.height <= 0.0 {
         return Err(Error::InvalidData("页面内容区尺寸无效".into()));
     }
-    if font.font_size <= 0 {
+    if fonts.is_empty() {
+        return Err(Error::InvalidData("未提供字库".into()));
+    }
+    if !fonts.iter().any(|f| f.font_size > 0) {
         return Err(Error::InvalidData("字库基准字号无效".into()));
     }
     let row_gap = f64::from(params.row_gap);
@@ -48,13 +63,14 @@ pub fn layout_grid(
             "格子尺寸无效（行列数或间隔过大）".into(),
         ));
     }
-    let base = cell_w.min(cell_h);
-    let scale = base / f64::from(font.font_size) * (f64::from(params.font_size) / 100.0);
+    let font_pct = f64::from(params.font_size) / 100.0;
 
     // CRLF 文本中的 '\r' 不占格（否则每行行首多一个隐形格，后续字符全部错位）
     let chars: Vec<char> = text.chars().filter(|&c| c != '\r').collect();
     let mut pages: Vec<Page> = Vec::new();
     let mut lines: Vec<GridLine> = Vec::new();
+    let mut missing: Vec<char> = Vec::new();
+    let mut fallback: Vec<char> = Vec::new();
     let mut pos = 0usize;
     let mut page_idx = 0usize;
 
@@ -83,19 +99,46 @@ pub fn layout_grid(
                     let next = chars[pos];
                     pos += 1;
                     count += 1;
-                    place_char(font, next, scale, cx, cy, cell_w, cell_h, &mut strokes);
-                    place_char(
-                        font,
-                        ch,
-                        scale,
-                        cx - cell_w / 3.0,
-                        cy,
+                    place_or_record(
+                        fonts,
+                        policy,
                         cell_w,
                         cell_h,
+                        font_pct,
+                        next,
+                        cx,
+                        cy,
                         &mut strokes,
+                        &mut missing,
+                        &mut fallback,
+                    );
+                    place_or_record(
+                        fonts,
+                        policy,
+                        cell_w,
+                        cell_h,
+                        font_pct,
+                        ch,
+                        cx - cell_w / 3.0,
+                        cy,
+                        &mut strokes,
+                        &mut missing,
+                        &mut fallback,
                     );
                 } else {
-                    place_char(font, ch, scale, cx, cy, cell_w, cell_h, &mut strokes);
+                    place_or_record(
+                        fonts,
+                        policy,
+                        cell_w,
+                        cell_h,
+                        font_pct,
+                        ch,
+                        cx,
+                        cy,
+                        &mut strokes,
+                        &mut missing,
+                        &mut fallback,
+                    );
                 }
                 if c == cols - 1 {
                     full = true;
@@ -113,16 +156,25 @@ pub fn layout_grid(
                 // 行尾禁则标点悬挂到末格右侧之外
                 let next = chars[pos];
                 if TAIL.contains(next) {
-                    place_char(
-                        font,
-                        next,
-                        scale,
-                        last_cx + cell_w,
-                        cy,
+                    let mut fb = Vec::new();
+                    place_or_record(
+                        fonts,
+                        policy,
                         cell_w,
                         cell_h,
+                        font_pct,
+                        next,
+                        last_cx + cell_w,
+                        cy,
                         &mut strokes,
+                        &mut missing,
+                        &mut fb,
                     );
+                    for c in fb {
+                        if !fallback.contains(&c) {
+                            fallback.push(c);
+                        }
+                    }
                     pos += 1;
                 }
                 if pos < chars.len() && chars[pos] == '\n' {
@@ -145,62 +197,123 @@ pub fn layout_grid(
             strokes: Vec::new(),
         });
     }
-    Ok((Artwork { pages }, lines))
+    Ok((
+        Artwork {
+            pages,
+            missing_glyphs: missing,
+            fallback_glyphs: fallback,
+        },
+        lines,
+    ))
 }
 
-/// 按标点类别把单字放入格内。
 #[allow(clippy::too_many_arguments)]
-fn place_char(
-    font: &Gfont,
-    ch: char,
-    scale: f64,
-    cx: f64,
-    cy: f64,
+fn place_or_record(
+    fonts: &[&Gfont],
+    policy: FallbackPolicy,
     cell_w: f64,
     cell_h: f64,
+    font_pct: f64,
+    ch: char,
+    cx: f64,
+    cy: f64,
     out: &mut Vec<Stroke>,
+    missing: &mut Vec<char>,
+    fallback: &mut Vec<char>,
 ) {
-    let Some(glyph) = font.glyph(ch) else { return };
-    let placed = place_glyph(glyph, Point::ZERO, scale);
-    let Some(bbox) = placed.bbox else { return };
-    let minx = bbox.min.x;
-    let miny = bbox.min.y;
-    let w = bbox.max.x - bbox.min.x;
-    let h = bbox.max.y - bbox.min.y;
-    // 归一化到原点后按类别平移（与原实现一致）。
-    let (tx, ty) = if PUNCT_D.contains(ch) {
-        (
-            cx - (cell_w / 2.0 - w) / 2.0 - minx,
-            cy + (cell_h / 2.0 - h) / 2.0,
-        )
-    } else if PUNCT_E.contains(ch) {
-        (cx - (cell_w / 2.0 - w) / 2.0 - minx, cy - h / 2.0)
-    } else if PUNCT_F.contains(ch) {
-        (cx + (cell_w / 2.0 - w) / 2.0, cy - h / 2.0)
-    } else if PUNCT_G.contains(ch) {
-        (
-            cx + (cell_w / 2.0 - w) / 2.0,
-            cy - (cell_h / 2.0 - h) / 2.0 - h,
-        )
-    } else if PUNCT_H.contains(ch) {
-        (
-            cx - (cell_w / 2.0 - w) / 2.0 - minx,
-            cy - (cell_h / 2.0 - h) / 2.0 - h,
-        )
-    } else {
-        (cx - w / 2.0, cy + miny + cell_h / 4.0)
-    };
-    for line in &placed.outlines {
-        if line.points.len() < 2 {
+    if ch.is_whitespace() {
+        return;
+    }
+    match place_char(fonts, policy, ch, cell_w, cell_h, font_pct, cx, cy, out) {
+        Some(0) => {}
+        Some(_) => {
+            if !fallback.contains(&ch) {
+                fallback.push(ch);
+            }
+        }
+        None => {
+            if !missing.contains(&ch) {
+                missing.push(ch);
+            }
+        }
+    }
+}
+
+/// 按标点类别把单字放入格内；返回命中的字库下标。
+#[allow(clippy::too_many_arguments)]
+fn place_char(
+    fonts: &[&Gfont],
+    policy: FallbackPolicy,
+    ch: char,
+    cell_w: f64,
+    cell_h: f64,
+    font_pct: f64,
+    cx: f64,
+    cy: f64,
+    out: &mut Vec<Stroke>,
+) -> Option<usize> {
+    for (fi, font) in fonts.iter().enumerate() {
+        if fi > 0 {
+            let allow = match policy {
+                FallbackPolicy::All => true,
+                FallbackPolicy::PunctuationOnly => is_fullwidth_punctuation(ch),
+                FallbackPolicy::None => false,
+            };
+            if !allow {
+                break;
+            }
+        }
+        if font.font_size <= 0 {
             continue;
         }
-        let pts = line
-            .points
-            .iter()
-            .map(|p| Point::new(p.x - minx + tx, p.y - miny + ty))
-            .collect();
-        out.push(Stroke::new(pts, line.closed));
+        let base = cell_w.min(cell_h);
+        let scale = base / f64::from(font.font_size) * font_pct;
+        let Some(glyph) = font.glyph(ch) else {
+            continue;
+        };
+        let placed = place_glyph(glyph, Point::ZERO, scale);
+        let Some(bbox) = placed.bbox else { continue };
+        let minx = bbox.min.x;
+        let miny = bbox.min.y;
+        let w = bbox.max.x - bbox.min.x;
+        let h = bbox.max.y - bbox.min.y;
+        // 归一化到原点后按类别平移（与原实现一致）。
+        let (tx, ty) = if PUNCT_D.contains(ch) {
+            (
+                cx - (cell_w / 2.0 - w) / 2.0 - minx,
+                cy + (cell_h / 2.0 - h) / 2.0,
+            )
+        } else if PUNCT_E.contains(ch) {
+            (cx - (cell_w / 2.0 - w) / 2.0 - minx, cy - h / 2.0)
+        } else if PUNCT_F.contains(ch) {
+            (cx + (cell_w / 2.0 - w) / 2.0, cy - h / 2.0)
+        } else if PUNCT_G.contains(ch) {
+            (
+                cx + (cell_w / 2.0 - w) / 2.0,
+                cy - (cell_h / 2.0 - h) / 2.0 - h,
+            )
+        } else if PUNCT_H.contains(ch) {
+            (
+                cx - (cell_w / 2.0 - w) / 2.0 - minx,
+                cy - (cell_h / 2.0 - h) / 2.0 - h,
+            )
+        } else {
+            (cx - w / 2.0, cy + miny + cell_h / 4.0)
+        };
+        for line in &placed.outlines {
+            if line.points.len() < 2 {
+                continue;
+            }
+            let pts = line
+                .points
+                .iter()
+                .map(|p| Point::new(p.x - minx + tx, p.y - miny + ty))
+                .collect();
+            out.push(Stroke::new(pts, line.closed));
+        }
+        return Some(fi);
     }
+    None
 }
 
 /// 便捷入口：单字库格子排版（丢弃行信息）。
