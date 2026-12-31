@@ -214,7 +214,7 @@ cargo build --release --workspace --all-features
 plotsmith fonts  <dir>                                   # 列出并加载字库（空目录/无 .gfont 返回非零）
 plotsmith gcode  "文字" --font 宋 --font-dir gcodeFonts -o out.gcode
 plotsmith render "文字" --font 宋 -o preview.png
-plotsmith render long.txt -o out.png --page 2            # 只导出第 2 页
+plotsmith render long.txt -o out.png --page-index 2       # 只导出第 2 页（--page 2 兼容）
 plotsmith render long.txt -o out.png --all-pages         # 逐页导出 out_p1.png/out_p2.png…
 plotsmith sim    out.gcode                               # 协议仿真器验证
 plotsmith send   out.gcode --port /dev/ttyUSB0 --baud 115200 --firmware grbl  # 真实串口下发（ps-cli 启用 serial）
@@ -223,6 +223,7 @@ plotsmith selfcheck --font-dir gcodeFonts                # 20 项功能自检
 ```
 
 - 未指定 `--font-dir` 时依次探测 `PLOTSMITH_FONT_DIR`、`gcodeFonts`、`runtime/gcodeFonts` 等位置。
+- 页面尺寸用 `--page-size WxH`（`--page WxH` 为兼容别名）；页码用 `--page-index N`（`--page N` 为兼容别名，仅 `render` 支持）。
 - 参数校验：未知参数、负边距、空文本/空模板、无字库等均给出中文错误并以退出码 `2` 失败；`fonts` 指向空目录同样返回非零。
 - 缺字：stderr 输出缺字清单并以退出码 `3` 结束（加 `--allow-missing` 可仅告警继续）；`--font-text` 回退时优先使用 `--font` 指定的主字库，全角标点只按相同码位回退。
 - 默认图像参数：波浪图每毫米 0.5 行、实心图每毫米 0.5 行（可用 `--lines-per-mm` 调整）。

@@ -413,7 +413,7 @@ impl PlotSmithApp {
                 }
                 if ui.small_button("导出日志").clicked() {
                     let dir = self.default_export_dir();
-                    let path = dir.join(format!("plotsmith-log-{}.log", chrono_like_stamp()));
+                    let path = log_file_path(&dir, &log_stamp());
                     let res = std::fs::create_dir_all(&dir)
                         .and_then(|()| std::fs::write(&path, self.log.join("\n")));
                     match res {
@@ -600,10 +600,39 @@ impl PlotSmithApp {
     }
 }
 
-/// 简单时间戳（本地时间秒级，用于日志文件名）。
-fn chrono_like_stamp() -> String {
+/// 日志文件名时间戳：Unix 纪元秒 + 毫秒（不依赖本地时区库）。
+fn log_stamp() -> String {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default();
-    format!("{}", now.as_secs())
+    format!("{}-{:03}", now.as_secs(), now.subsec_millis())
+}
+
+/// 生成不覆盖已有文件的日志路径（同毫秒内连续导出时追加序号）。
+fn log_file_path(dir: &std::path::Path, stamp: &str) -> std::path::PathBuf {
+    let mut candidate = dir.join(format!("plotsmith-log-{stamp}.log"));
+    let mut seq = 1;
+    while candidate.exists() {
+        candidate = dir.join(format!("plotsmith-log-{stamp}-{seq}.log"));
+        seq += 1;
+    }
+    candidate
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn log_file_path_avoids_overwriting_same_stamp() {
+        let dir = std::env::temp_dir().join(format!("plotsmith-log-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let stamp = "1700000000-123";
+        let first = log_file_path(&dir, stamp);
+        std::fs::write(&first, b"first").unwrap();
+        let second = log_file_path(&dir, stamp);
+        assert_ne!(first, second);
+        assert!(second.to_string_lossy().ends_with("-1.log"), "{second:?}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
 }

@@ -148,7 +148,12 @@ impl PlotSmithApp {
         }
         if restart {
             match ps_update::restart_current() {
-                Ok(()) => self.status = "正在重启以应用更新…".into(),
+                Ok(()) => {
+                    self.status = "正在重启以应用更新…".into();
+                    // 新进程已启动，必须结束当前进程，避免旧窗口残留/多实例
+                    self.allow_close = true;
+                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                }
                 Err(err) => {
                     self.update.error = true;
                     self.update.message = format!("重启失败：{err}");

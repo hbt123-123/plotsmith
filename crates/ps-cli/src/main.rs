@@ -55,7 +55,7 @@ fn print_help() {
   --font-dir DIR        字库目录（默认自动查找 ./gcodeFonts、runtime/gcodeFonts）
   --font NAME           指定字库（名称 / 标题 / 文件名片段）
   --font-text           使用字库回退模式（FontText：逐字找可用字库）
-  --page WxH            页面尺寸 mm（默认 209x296）
+  --page-size WxH       页面尺寸 mm（默认 209x296；--page WxH 为兼容别名）
   --left/--right/--top/--bottom MM   页边距（默认 31.8/31.8/25.4/25.4）
   --font-size PCT       字号百分比（默认 95）
   --line-height K       行高倍率（1.0 ≈ 10mm 行高，默认 1.0）
@@ -83,7 +83,7 @@ fn print_help() {
 
 render 选项:
   --width PX / --height PX           输出图尺寸（默认 900x1200）
-  --page N                           导出第 N 页（1 起；默认第 1 页）
+  --page-index N                     导出第 N 页（1 起；--page N 为兼容别名）
   --all-pages                        逐页导出全部页面（输出名追加 _p1/_p2…）
 
 说明:
@@ -119,6 +119,8 @@ fn parse_args(args: &[String]) -> Result<(HashMap<String, String>, Vec<String>),
         "font",
         "font-text",
         "page",
+        "page-size",
+        "page-index",
         "left",
         "right",
         "top",
@@ -380,14 +382,26 @@ fn build_app(opts: &HashMap<String, String>) -> Result<(AppService, PageTemplate
         }
     }
 
-    // 页面模板
+    // 页面模板：--page-size 为明确命名，--page WxH 保留为兼容别名。
     let mut template = PageTemplate::default();
+    if let Some(spec) = opts.get("page-size") {
+        let Some((w, h)) = spec.split_once(['x', 'X', '*']) else {
+            return Err(format!("--page-size 格式应为 WxH（如 209x296）: {spec}"));
+        };
+        template.width = w.parse().map_err(|_| format!("无效页宽: {w}"))?;
+        template.height = h.parse().map_err(|_| format!("无效页高: {h}"))?;
+    }
     if let Some(page) = opts.get("page") {
         if let Some((w, h)) = page.split_once(['x', 'X', '*']) {
+            if opts.contains_key("page-size") {
+                return Err("--page WxH 与 --page-size 不能同时使用".into());
+            }
             template.width = w.parse().map_err(|_| format!("无效页宽: {w}"))?;
             template.height = h.parse().map_err(|_| format!("无效页高: {h}"))?;
         } else if page.parse::<usize>().is_err() {
-            return Err(format!("--page 格式应为 WxH（如 209x296）: {page}"));
+            return Err(format!(
+                "--page 格式应为 WxH（页面尺寸）或页码整数（仅 render）: {page}"
+            ));
         }
         // 纯整数由 render 子命令解释为页码（--page N）；其余命令忽略
     }
@@ -735,11 +749,17 @@ fn report_layout_diagnostics(opts: &HashMap<String, String>, artwork: &Artwork) 
 }
 
 fn cmd_gcode(opts: &HashMap<String, String>, positional: &[String]) -> Result<i32, String> {
+    if opts.contains_key("page-index") {
+        return Err("--page-index 仅用于 render；gcode 请用 --page-size WxH".into());
+    }
     if opts
         .get("page")
         .is_some_and(|v| !v.contains(['x', 'X', '*']) && v.parse::<usize>().is_ok())
     {
-        return Err("--page 页码仅用于 render；gcode 的 --page 需为 WxH 页面尺寸".into());
+        return Err(
+            "--page 页码仅用于 render；gcode 的页面尺寸请用 --page-size WxH（--page WxH 兼容）"
+                .into(),
+        );
     }
     let (mut app, template) = build_app(opts)?;
     let job = build_job(opts, positional, template)?;
@@ -832,15 +852,16 @@ fn cmd_render(opts: &HashMap<String, String>, positional: &[String]) -> Result<i
         .unwrap_or_else(|| "out.png".to_string());
     let page_count = artwork.pages.len().max(1);
     let all_pages = opts.contains_key("all-pages");
-    let page_sel = match opts.get("page") {
+    // --page-index 为明确命名；--page N 保留为兼容别名（--page WxH 仍表示页面尺寸）
+    let page_sel = match opts.get("page-index").or_else(|| opts.get("page")) {
         Some(v) if !v.contains(['x', 'X', '*']) => Some(
             v.parse::<usize>()
-                .map_err(|_| format!("--page 需要页码整数（从 1 开始）: {v}"))?,
+                .map_err(|_| format!("--page-index/--page 需要页码整数（从 1 开始）: {v}"))?,
         ),
         _ => None,
     };
     if all_pages && page_sel.is_some() {
-        return Err("--page 与 --all-pages 不能同时使用".into());
+        return Err("--page-index/--page 与 --all-pages 不能同时使用".into());
     }
     let pages: Vec<usize> = if all_pages {
         (0..page_count).collect()
@@ -848,14 +869,14 @@ fn cmd_render(opts: &HashMap<String, String>, positional: &[String]) -> Result<i
         let p = page_sel.unwrap_or(1);
         if p == 0 || p > page_count {
             return Err(format!(
-                "--page {p} 超出范围：共 {page_count} 页（页码从 1 开始）"
+                "--page-index {p} 超出范围：共 {page_count} 页（页码从 1 开始）"
             ));
         }
         vec![p - 1]
     };
     if !all_pages && page_sel.is_none() && page_count > 1 {
         eprintln!(
-            "plotsmith: 共 {page_count} 页，仅导出第 1 页；使用 --page N 或 --all-pages 导出其余页"
+            "plotsmith: 共 {page_count} 页，仅导出第 1 页；使用 --page-index N 或 --all-pages 导出其余页"
         );
     }
     for &idx in &pages {
@@ -1455,5 +1476,62 @@ fn main() -> ExitCode {
             eprintln!("plotsmith: {message}");
             ExitCode::from(2)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    #[test]
+    fn unknown_option_is_rejected() {
+        let err = parse_args(&args(&["render", "in.png", "--nope", "1"])).unwrap_err();
+        assert!(err.contains("未知参数 --nope"), "{err}");
+    }
+
+    #[test]
+    fn bool_flags_do_not_consume_following_value() {
+        let (opts, positional) = parse_args(&args(&[
+            "render",
+            "in.png",
+            "--all-pages",
+            "--page-index",
+            "2",
+        ]))
+        .unwrap();
+        assert_eq!(opts.get("all-pages").map(String::as_str), Some("true"));
+        assert_eq!(opts.get("page-index").map(String::as_str), Some("2"));
+        assert_eq!(positional, vec!["render", "in.png"]);
+    }
+
+    #[test]
+    fn page_size_and_page_index_are_separate_options() {
+        let (opts, _) = parse_args(&args(&[
+            "render",
+            "in.png",
+            "--page-size",
+            "100x200",
+            "--page-index",
+            "3",
+        ]))
+        .unwrap();
+        assert_eq!(opts.get("page-size").map(String::as_str), Some("100x200"));
+        assert_eq!(opts.get("page-index").map(String::as_str), Some("3"));
+    }
+
+    #[test]
+    fn page_output_path_appends_page_suffix() {
+        assert_eq!(page_output_path("out.png", 2), "out_p2.png");
+        assert_eq!(page_output_path("out", 3), "out_p3");
+    }
+
+    #[test]
+    fn missing_output_value_is_reported() {
+        let err = parse_args(&args(&["gcode", "in.txt", "-o"])).unwrap_err();
+        assert!(err.contains("缺少输出路径"), "{err}");
     }
 }

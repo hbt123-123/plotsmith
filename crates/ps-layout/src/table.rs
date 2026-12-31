@@ -9,7 +9,7 @@ use ps_core::{
 };
 use ps_font::Gfont;
 
-use crate::text::{layout_text_with_policy, FallbackPolicy};
+use crate::text::{layout_text_with_policy, rows_for_page, FallbackPolicy};
 
 /// 表格数据：文本网格 + 可选列宽/行高（mm）+ 合并区域 + 正文段落。
 #[derive(Debug, Clone, Default)]
@@ -163,13 +163,11 @@ pub fn layout_table_with(
         if para.trim().is_empty() {
             continue;
         }
-        if page_has_content && y + nominal_row > bottom_limit {
-            push_page(&mut pages, &mut strokes);
-            y = template.top;
-        }
+        // 段落按整页内容区排版：先算出实际占用高度，再决定是否需要换页。
+        // 这样长段落不会被截断，中途开始时也不会按整页高度越过内容区。
         let sub = PageTemplate {
             width: content.width,
-            height: nominal_row,
+            height: content.height,
             left: 0.0,
             right: 0.0,
             top: 0.0,
@@ -179,7 +177,7 @@ pub fn layout_table_with(
         let tp = TextParams {
             page: sub,
             font_size: params.font_size,
-            line_height: 1.0,
+            line_height: f64::from(params.line_height).max(0.1) as f32,
             letter_spacing: 0.0,
             align: params.align,
             first_line_indent: 0.0,
@@ -196,8 +194,32 @@ pub fn layout_table_with(
                 fallback_glyphs.push(c);
             }
         }
-        if let Some(p) = art.pages.first() {
+        let rows = rows_for_page(&tp.page, &tp).max(1);
+        let line_h = content.height / rows as f64;
+        let para_pages = art.pages.len().max(1);
+        let last_max_y = art
+            .pages
+            .last()
+            .map(|p| {
+                p.strokes
+                    .iter()
+                    .flat_map(|s| s.points.iter())
+                    .map(|q| q.y)
+                    .fold(0.0f64, f64::max)
+            })
+            .unwrap_or(0.0);
+        let para_height =
+            (para_pages - 1) as f64 * content.height + (last_max_y + line_h * 0.5).max(line_h);
+        if page_has_content && y + para_height > bottom_limit {
+            push_page(&mut pages, &mut strokes);
+            y = template.top;
+        }
+        for (pi, p) in art.pages.iter().enumerate() {
+            let mut sub_max_y: f64 = 0.0;
             for s in &p.strokes {
+                for pt in &s.points {
+                    sub_max_y = sub_max_y.max(pt.y);
+                }
                 let pts = s
                     .points
                     .iter()
@@ -205,15 +227,33 @@ pub fn layout_table_with(
                     .collect();
                 strokes.push(Stroke::new(pts, s.closed));
             }
+            page_has_content = true;
+            if pi + 1 < para_pages {
+                // 段落跨页：换页继续，不能只保留第一页
+                push_page(&mut pages, &mut strokes);
+                y = template.top;
+            } else {
+                y += (sub_max_y + line_h * 0.5).max(line_h);
+            }
         }
-        y += nominal_row;
-        page_has_content = true;
     }
 
     // 2) 表格主体
     for ri in 0..row_count {
         let h = row_h[ri];
-        if page_has_content && y + h > bottom_limit {
+        // 合并单元格必须整体放在同一页：按锚点行上最高的合并区判断分页，
+        // 否则跨页时会画到内容区/纸面之外，且下一页的 covered 行不会续画。
+        let mut row_need = h;
+        for ci in 0..cols {
+            if covered[ri][ci] {
+                continue;
+            }
+            let (dr, _) = spans[ri][ci];
+            if dr > 0 {
+                row_need = row_need.max(row_h[ri..=ri + dr].iter().sum::<f64>());
+            }
+        }
+        if page_has_content && y + row_need > bottom_limit {
             push_page(&mut pages, &mut strokes);
             y = template.top;
         }
@@ -236,12 +276,17 @@ pub fn layout_table_with(
                 let pad = (cell_w.min(cell_h) * 0.15).clamp(0.6, 1.5);
                 let inner_w = (cell_w - 2.0 * pad).max(0.5);
                 let inner_h = (cell_h - 2.0 * pad).max(0.5);
-                // 内容过宽时按字数估算缩小字号，避免自动换行后被单元高度裁掉
+                // 内容过宽时按字数估算缩小字号，避免自动换行后被单元高度裁掉。
+                // 单字尺寸应取单元格内的实际排版行高，而不是整个内高：
+                // 高窄合并单元格若把内高当字宽，会被误判为超宽并压到最小字号。
                 let char_count = text.chars().filter(|c| !c.is_whitespace()).count().max(1) as f64;
                 let mut cell_font_size = f64::from(params.font_size).max(1.0);
-                let est_w = char_count * inner_h * (cell_font_size / 100.0) * 0.95;
+                let inner_rows = (inner_h / crate::text::NOMINAL_ROW_MM).floor().max(1.0);
+                let inner_line_h = inner_h / inner_rows;
+                let est_w = char_count * inner_line_h * (cell_font_size / 100.0) * 0.95;
                 if est_w > inner_w {
-                    cell_font_size = (inner_w / (char_count * inner_h * 0.95) * 100.0).max(10.0);
+                    cell_font_size =
+                        (inner_w / (char_count * inner_line_h * 0.95) * 100.0).max(10.0);
                 }
                 let merged = dr > 0 || dc > 0;
                 let sub = PageTemplate {
@@ -463,5 +508,87 @@ mod tests {
         let art = layout_table(&data, &params(), &font()).unwrap();
         // 2 段 + 1 单元文字 + 1 条格线
         assert_eq!(art.stroke_count(), 4);
+    }
+
+    #[test]
+    fn long_paragraph_wraps_all_lines_instead_of_truncating() {
+        let mut p = params();
+        p.page.width = 4.0;
+        p.page.height = 10.0;
+        p.draw_grid = false;
+        let data = TableData {
+            paragraphs: vec!["甲乙甲乙甲乙甲乙".into()],
+            ..Default::default()
+        };
+        let art = layout_table(&data, &p, &font()).unwrap();
+        assert!(art.pages.len() >= 2, "长段落应跨页排下");
+        assert_eq!(art.stroke_count(), 8, "8 个字必须全部排下，不能只画首行");
+    }
+
+    #[test]
+    fn vertical_merge_is_moved_to_next_page_when_crossing_bottom() {
+        let mut p = params();
+        p.page.width = 40.0;
+        p.page.height = 25.0; // 内容区 25mm，仅容 2 个 10mm 行
+        let data = TableData {
+            rows: vec![vec!["".into()]; 4],
+            row_heights: Some(vec![10.0; 4]),
+            merges: vec![(2, 0, 3, 0)],
+            ..Default::default()
+        };
+        let art = layout_table(&data, &p, &font()).unwrap();
+        assert_eq!(art.pages.len(), 2, "合并区整体应移到下一页");
+        let page2 = &art.pages[1];
+        assert_eq!(page2.strokes.len(), 1, "第 2 页应只有合并区外框");
+        let ys: Vec<f64> = page2.strokes[0].points.iter().map(|q| q.y).collect();
+        let (min_y, max_y) = (
+            ys.iter().copied().fold(f64::INFINITY, f64::min),
+            ys.iter().copied().fold(f64::NEG_INFINITY, f64::max),
+        );
+        assert!(max_y <= 25.0 + 1e-6, "合并区不得越出内容区: {max_y}");
+        assert!((max_y - min_y - 20.0).abs() < 0.01, "合并区高度应为 2 行");
+    }
+
+    #[test]
+    fn tall_narrow_merged_cell_keeps_readable_font_size() {
+        let mut p = params();
+        p.page.width = 40.0;
+        p.page.height = 80.0;
+        let data = TableData {
+            rows: vec![vec!["甲乙".into()], vec!["".into()]],
+            col_widths: Some(vec![12.0]),
+            row_heights: Some(vec![30.0, 30.0]),
+            merges: vec![(0, 0, 1, 0)],
+            ..Default::default()
+        };
+        let art = layout_table(&data, &p, &font()).unwrap();
+        let page = &art.pages[0];
+        let glyphs: Vec<&Stroke> = page
+            .strokes
+            .iter()
+            .filter(|s| {
+                let max_x = s
+                    .points
+                    .iter()
+                    .map(|q| q.x)
+                    .fold(f64::NEG_INFINITY, f64::max);
+                let min_x = s.points.iter().map(|q| q.x).fold(f64::INFINITY, f64::min);
+                max_x - min_x < 10.0
+            })
+            .collect();
+        assert_eq!(glyphs.len(), 2, "应排出 2 个字");
+        for g in glyphs {
+            let max_x = g
+                .points
+                .iter()
+                .map(|q| q.x)
+                .fold(f64::NEG_INFINITY, f64::max);
+            let min_x = g.points.iter().map(|q| q.x).fold(f64::INFINITY, f64::min);
+            assert!(
+                max_x - min_x > 0.3,
+                "高窄合并单元格不应把字号压到最小: 字宽 {}",
+                max_x - min_x
+            );
+        }
     }
 }

@@ -814,14 +814,16 @@ impl PlotSmithApp {
                     self.push_log(format!("[字库] {note}"));
                 }
                 // 启动时自动选中默认字库不应让初始空项目变成“有未保存修改”
+                // 但若用户在异步扫描期间已经编辑，不能把输入内容并入保存基准，
+                // 否则 dirty 被清掉后关闭不提示、自动保存也不触发。
                 if self.project_path.is_none()
                     && self.recovery.is_none()
                     && self.confirm_action.is_none()
+                    && !self.dirty
                 {
                     let light = self.snapshot_light();
                     self.saved_light = Some(light.clone());
                     self.last_light = light;
-                    self.dirty = false;
                 }
             }
             None => {

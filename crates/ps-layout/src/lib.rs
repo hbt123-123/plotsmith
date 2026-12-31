@@ -203,6 +203,25 @@ impl LayoutService {
             .extension()
             .and_then(|e| e.to_str())
             .map(|e| e.to_ascii_lowercase());
+        // 表格模式只接受文档或纯文本；图片/压缩包等二进制文件若回退为
+        // UTF-8 lossy + 分隔文本会排出乱码表格，必须在入口拒绝。
+        const TABLE_EXTS: &[&str] = &["docx", "xlsx", "xlsm", "txt", "md", "csv", "tsv", "tab"];
+        match ext.as_deref() {
+            Some(e) if TABLE_EXTS.contains(&e) => {}
+            Some(e) => {
+                return Err(Error::UnsupportedFormat(format!(
+                    ".{e} 不能用于表格模式（支持 docx/xlsx/xlsm/txt/md/csv/tsv）"
+                )))
+            }
+            None => {
+                // 无扩展名（如标准输入）仅接受 UTF-8 文本
+                if std::str::from_utf8(&bytes).is_err() {
+                    return Err(Error::UnsupportedFormat(
+                        "表格模式输入不是 UTF-8 文本（支持 docx/xlsx/xlsm/txt/md/csv/tsv）".into(),
+                    ));
+                }
+            }
+        }
         let is_office = matches!(ext.as_deref(), Some("docx") | Some("xlsx") | Some("xlsm"));
         let mut data = TableData::default();
         match ps_doc::extract_bytes(name_ref, &bytes) {
@@ -452,6 +471,56 @@ mod tests {
             )
             .unwrap();
         assert_eq!(table.stroke_count(), 4);
+    }
+
+    #[test]
+    fn table_rejects_binary_file_types() {
+        let service = LayoutService::new(FontLibrary::new(vec![font()]));
+        let (settings, profile) = ctx();
+        let ctx = ProcessContext {
+            settings: &settings,
+            profile: &profile,
+        };
+        let err = service
+            .layout(
+                &SourceInput::Bytes {
+                    name: Some("photo.png".into()),
+                    data: vec![0x89, b'P', b'N', b'G', 0, 1, 2],
+                },
+                &LayoutParams::Table(TableParams {
+                    page: page(),
+                    draw_grid: false,
+                    ..Default::default()
+                }),
+                &ctx,
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("不支持"), "err={err}");
+    }
+
+    #[test]
+    fn table_accepts_tsv_bytes() {
+        let service = LayoutService::new(FontLibrary::new(vec![font()]));
+        let (settings, profile) = ctx();
+        let ctx = ProcessContext {
+            settings: &settings,
+            profile: &profile,
+        };
+        let art = service
+            .layout(
+                &SourceInput::Bytes {
+                    name: Some("data.tsv".into()),
+                    data: "中\t文\n甲\t乙".as_bytes().to_vec(),
+                },
+                &LayoutParams::Table(TableParams {
+                    page: page(),
+                    draw_grid: false,
+                    ..Default::default()
+                }),
+                &ctx,
+            )
+            .unwrap();
+        assert_eq!(art.stroke_count(), 4);
     }
 
     #[test]

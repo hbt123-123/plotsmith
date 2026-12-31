@@ -52,8 +52,11 @@ pub type Result<T, E = UpdateError> = std::result::Result<T, E>;
 /// 把更新错误转成面向用户的中文提示（网络/代理问题不直接暴露原始 TLS 错误）。
 pub fn friendly_error(err: &UpdateError, current_version: &str) -> String {
     match err {
-        UpdateError::Http(_) | UpdateError::Io(_) => format!(
+        UpdateError::Http(_) => format!(
             "无法连接更新服务器（可能受网络或代理限制），当前版本 {current_version} 可继续使用"
+        ),
+        UpdateError::Io(e) => format!(
+            "本地文件操作失败：{e}（请检查磁盘空间/写权限），当前版本 {current_version} 可继续使用"
         ),
         UpdateError::Manifest(msg) => format!("更新服务器返回的清单无效：{msg}"),
         other => other.to_string(),
@@ -493,6 +496,17 @@ mod tests {
         assert!(msg.contains("无法连接更新服务器"), "{msg}");
         assert!(msg.contains("当前版本 0.1.8 可继续使用"), "{msg}");
         assert!(!msg.contains("tls"), "{msg}");
+    }
+
+    #[test]
+    fn io_errors_are_reported_as_local_failures() {
+        let err = UpdateError::Io(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "denied",
+        ));
+        let msg = friendly_error(&err, "0.1.8");
+        assert!(msg.contains("本地文件操作失败"), "{msg}");
+        assert!(!msg.contains("无法连接更新服务器"), "{msg}");
     }
 
     #[test]

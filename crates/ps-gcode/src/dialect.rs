@@ -263,6 +263,7 @@ impl Dialect for GrblDialect {
     }
 
     fn end(&mut self) -> Vec<String> {
+        self.last_feed = None;
         let mut lines = vec![self.pen_line(true)];
         let p = &self.config.profile;
         if p.tool_off_delay > 0.0 {
@@ -275,10 +276,14 @@ impl Dialect for GrblDialect {
     }
 
     fn pen(&mut self, down: bool) -> Vec<String> {
+        // Stepper 笔控的抬落笔行同样带 F，会改写固件模态进给
+        self.last_feed = None;
         vec![self.pen_line(!down)]
     }
 
     fn rapid(&mut self, to: Point) -> Vec<String> {
+        // G0 行带 jog_speed 的 F，后续 G1 不能再按旧 last_feed 省略
+        self.last_feed = None;
         vec![self.line("G0", to.x, to.y, self.config.profile.jog_speed)]
     }
 
@@ -292,10 +297,13 @@ impl Dialect for GrblDialect {
     }
 
     fn home(&mut self) -> Vec<String> {
+        self.last_feed = None;
         vec!["G90G0 X0Y0".into()]
     }
 
     fn jog(&mut self, delta: Point, feed: u32) -> Vec<String> {
+        // 点动也会输出 F（0.9 的相对移动更是模态进给），保守清空
+        self.last_feed = None;
         if self.is_v11() {
             // $J= 点动不改变模态状态
             vec![format!("$J=G21G91X{}Y{}Z0F{feed}", delta.x, delta.y)]
@@ -489,6 +497,7 @@ impl Dialect for MarlinDialect {
     }
 
     fn end(&mut self) -> Vec<String> {
+        self.last_feed = None;
         let mut lines = vec![self.pen_line(true)];
         let p = &self.config.profile;
         if p.tool_off_delay > 0.0 {
@@ -506,10 +515,14 @@ impl Dialect for MarlinDialect {
     }
 
     fn pen(&mut self, down: bool) -> Vec<String> {
+        // KAT/Stepper/Extruder 的抬落笔行带 F，会改写固件模态进给
+        self.last_feed = None;
         vec![self.pen_line(!down)]
     }
 
     fn rapid(&mut self, to: Point) -> Vec<String> {
+        // G0 行带 jog_speed 的 F，后续 G1 不能再按旧 last_feed 省略
+        self.last_feed = None;
         vec![format!(
             "G0 X{}Y{}F{}",
             fmt3(to.x),
@@ -528,10 +541,12 @@ impl Dialect for MarlinDialect {
     }
 
     fn home(&mut self) -> Vec<String> {
+        self.last_feed = None;
         vec!["G90".into(), self.home_line()]
     }
 
     fn jog(&mut self, delta: Point, feed: u32) -> Vec<String> {
+        self.last_feed = None;
         vec![
             "G91".into(),
             format!("G0 X{}Y{}F{feed}", delta.x, delta.y),
@@ -956,7 +971,7 @@ mod tests {
     }
 
     #[test]
-    fn paged_program_marks_pages_and_omits_repeated_feed() {
+    fn paged_program_marks_pages_and_keeps_feed_after_rapid() {
         use std::ops::Range;
         let mut d = GrblDialect::new(DialectConfig::new(profile(Firmware::Grbl)));
         let mut artwork = sample_artwork();
@@ -973,8 +988,45 @@ mod tests {
         let g1: Vec<&str> = text.lines().filter(|l| l.starts_with("G1 ")).collect();
         assert_eq!(g1.len(), 2, "g1={g1:?}");
         assert!(g1[0].ends_with("F1000"), "首条走线带 F: {}", g1[0]);
-        assert!(!g1[1].contains('F'), "相同进给省略重复 F: {}", g1[1]);
+        assert!(
+            g1[1].contains("F1000"),
+            "G0 空移已改写模态进给，换页后必须重新声明 F: {}",
+            g1[1]
+        );
         let _ = Range::<usize> { start: 0, end: 0 };
+    }
+
+    #[test]
+    fn grbl_feed_is_omitted_only_for_consecutive_linear_moves() {
+        let mut d = GrblDialect::new(DialectConfig::new(profile(Firmware::Grbl)));
+        let _ = d.begin();
+        assert!(d.linear(Point::new(1.0, 1.0), 1000)[0].contains("F1000"));
+        assert!(
+            !d.linear(Point::new(2.0, 2.0), 1000)[0].contains('F'),
+            "连续同进给走线可省略 F"
+        );
+        let _ = d.rapid(Point::new(3.0, 3.0));
+        assert!(
+            d.linear(Point::new(4.0, 4.0), 1000)[0].contains("F1000"),
+            "G0 之后必须重新声明进给"
+        );
+        let _ = d.pen(false);
+        assert!(
+            d.linear(Point::new(5.0, 5.0), 1000)[0].contains("F1000"),
+            "抬落笔之后必须重新声明进给"
+        );
+    }
+
+    #[test]
+    fn marlin_feed_is_kept_after_rapid_and_pen() {
+        let mut d = MarlinDialect::new(DialectConfig::new(profile(Firmware::Marlin)), false);
+        let _ = d.begin();
+        assert!(d.linear(Point::new(1.0, 1.0), 1000)[0].contains("F1000"));
+        assert!(!d.linear(Point::new(2.0, 2.0), 1000)[0].contains('F'));
+        let _ = d.rapid(Point::new(3.0, 3.0));
+        assert!(d.linear(Point::new(4.0, 4.0), 1000)[0].contains("F1000"));
+        let _ = d.pen(true);
+        assert!(d.linear(Point::new(5.0, 5.0), 1000)[0].contains("F1000"));
     }
 
     #[test]
