@@ -6,6 +6,7 @@ name: Release
 # - 手动运行：同样走自动版本号。
 #
 # 只发布 Windows x64 便携包；Linux / macOS 可自行从源码构建。
+# 纯文档 / workflow 变更（docs/**、**/*.md、.github/workflows/**）不触发发布，避免白跑版本号。
 on:
   push:
     branches: [main, master]
@@ -15,6 +16,8 @@ on:
       - "docs/**"
       - "**/*.md"
       - ".gitignore"
+      # 纯 workflow/配置变更不出新版本：避免只改 CI 也白跑一次发布。
+      - ".github/workflows/**"
   workflow_dispatch:
 
 permissions:
