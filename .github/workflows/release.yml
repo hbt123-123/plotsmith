@@ -22,10 +22,8 @@ on:
 permissions:
   contents: read
 
-concurrency:
-  group: release-${{ github.ref }}
-  cancel-in-progress: false
-
+# 不做工作流级并发限制：每次推送都用独立版本号发布，
+# 避免某次 macOS 运行器排队把后续发布一起堵住。
 env:
   CARGO_TERM_COLOR: always
 
