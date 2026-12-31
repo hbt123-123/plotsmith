@@ -178,6 +178,7 @@ impl Updater {
         let agent = ureq::AgentBuilder::new()
             .timeout_connect(Duration::from_secs(15))
             .timeout_read(Duration::from_secs(60))
+            .try_proxy_from_env(true)
             .user_agent(USER_AGENT)
             .build();
         let response = agent
@@ -260,6 +261,7 @@ fn download(url: &str, dest: &Path, expected_sha256: &str) -> Result<()> {
     let agent = ureq::AgentBuilder::new()
         .timeout_connect(Duration::from_secs(15))
         .timeout_read(Duration::from_secs(120))
+        .try_proxy_from_env(true)
         .user_agent(USER_AGENT)
         .build();
     let response = agent

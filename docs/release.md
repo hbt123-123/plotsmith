@@ -28,7 +28,7 @@ macOS 构建是独立任务（`continue-on-error`）：运行器排队较久时�
 | 平台 | 产物 | 内容 |
 | --- | --- | --- |
 | Windows x64 | `plotsmith-windows-x64.zip` | `plotsmith.exe`、`plotsmith-gui.exe`、`README.md`、`LICENSE`、`docs/` |
-| Linux x64 | `plotsmith-linux-x64.tar.gz` | `plotsmith`、`plotsmith-gui` 及同样文档 |
+| Linux x64 | `plotsmith-linux-x64.tar.gz` | `plotsmith`、`plotsmith-gui` 及同样文档；基于 Ubuntu 22.04 构建（glibc ≥ 2.35） |
 | macOS arm64 | `plotsmith-macos-arm64.tar.gz` | `plotsmith`、`plotsmith-gui` 及同样文档 |
 
 不包含 `gcodeFonts` 字库目录与用户设置；字库需自行获取并在首次启动时指定。
@@ -64,6 +64,8 @@ macOS 构建是独立任务（`continue-on-error`）：运行器排队较久时�
 | --- | --- |
 | `PLOTSMITH_UPDATE_REPO` | 覆盖仓库（`owner/repo`），用于 Fork 或迁移 |
 | `PLOTSMITH_UPDATE_URL` | 直接指定 `update.json` 的完整地址（镜像/自建源） |
+
+更新器会自动读取 `HTTPS_PROXY` / `HTTP_PROXY` 环境变量，便于在代理网络下检查与下载。
 
 若仓库改名，除环境变量外，还应同步修改 `crates/ps-update/src/lib.rs` 中的 `DEFAULT_REPO`。
 

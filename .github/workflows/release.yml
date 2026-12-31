@@ -68,7 +68,8 @@ jobs:
         include:
           - os: windows-latest
             archive: plotsmith-windows-x64.zip
-          - os: ubuntu-latest
+          # 固定较老的 Ubuntu 基座，保证产物在常见发行版上可运行（glibc ≥ 2.35）
+          - os: ubuntu-22.04
             archive: plotsmith-linux-x64.tar.gz
     env:
       PLOTSMITH_BUILD_VERSION: ${{ needs.prepare.outputs.version }}
