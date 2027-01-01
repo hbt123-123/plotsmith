@@ -83,7 +83,10 @@ pub struct TableParams {
     pub page: PageTemplate,
     pub cell_gap: f32,
     pub draw_grid: bool,
+    /// 预留字段：当前排版与导出均未读取，仅为兼容既有项目文件保留。
     pub background_alpha: f32,
+    /// 纯文本无 tab/逗号时是否按空白分列（默认关闭，保持「每行一列」的既有行为）。
+    pub split_whitespace: bool,
     /// 单元格内文字字号（相对单元格行高百分比）。
     pub font_size: f32,
     /// 单元格内行高倍率。
@@ -99,6 +102,7 @@ impl Default for TableParams {
             cell_gap: 0.0,
             draw_grid: true,
             background_alpha: 1.0,
+            split_whitespace: false,
             font_size: 95.0,
             line_height: 1.0,
             align: Align::Left,

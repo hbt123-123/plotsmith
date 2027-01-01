@@ -48,7 +48,9 @@ fn print_help() {
 输入:
   文件路径 | `-` 从标准输入读取 | 其它字符串按字面文本处理
   按扩展名自动选择模式：png/jpg/bmp/gif/tif/webp→图像，svg/dxf→矢量，
-  docx/xlsx/xlsm→表格（仅红字），json→誊写模板，其余→文字。也可用下方标志显式指定。
+  docx/xlsx/xlsm→表格（仅红字），csv/tsv→表格，json→誊写模板，
+  含管道表格的 md/markdown→表格，其余→文字。也可用下方标志显式指定。
+  形似路径（含 / \\ 或已知扩展名）但文件不存在时直接报错，不再当文字排版。
 
 排版选项（gcode / render 共用）:
   --font-dir DIR        字库目录（默认自动查找 ./gcodeFonts、runtime/gcodeFonts）
@@ -59,14 +61,17 @@ fn print_help() {
   --font-size PCT       字号百分比（默认 95，须 > 0）
   --line-height K       行高倍率（1.0 ≈ 10mm 行高，默认 1.0，须 > 0）
   --spacing MM          字间距 mm（默认 0，不能为负；实际字距 = max(设定值, 最小安全字距)，
-                        最小安全字距约为字高的 13%，默认页/95% 字号约 1.26mm）
-  --align left|center|right|disperse 行对齐（默认 center；非法值报错）
+                        最小安全字距约为字高的 13%，默认页/95% 字号约 1.26mm；
+                        字形之间与空格字符都适用该下限，故 0~1.26mm 排版结果相同）
+  --align left|center|right|disperse 行对齐（默认 center；非法值报错，任何模式都校验）
   --first-indent MM / --hang-indent MM   首行 / 悬挂缩进（不能为负）
 
 模式选项（显式覆盖自动检测）:
   --grid                格子排版：--rows N --cols N --row-gap MM --col-gap MM
-  --table               表格排版：--cell-gap MM --no-grid --bg-alpha K
-                        （支持 docx/xlsx/xlsm/txt/md/csv/tsv；Markdown 管道表格按列解析）
+  --table               表格排版：--cell-gap MM --no-grid --table-split-whitespace
+                        （支持 docx/xlsx/xlsm/txt/md/csv/tsv；Markdown 管道表格按列解析，
+                          单元格内的 \\| 视为字面竖线，紧凑分隔行 |-|-| 同样识别；
+                          纯文本默认每行一列，需要按空白分列时加 --table-split-whitespace）
   --image-mode MODE     图像矢量化：edge|thinning|squiggle|lines
                         edge: --threshold 0..1 --turd N --thin --thin-thr 0..255
                         thinning: --smooth N --simplify PX --thin 0..255
@@ -75,6 +80,7 @@ fn print_help() {
                         共用: --max-size PX
   --vector              矢量导入：--simplify MM（不能为负） --curve-fit
   --template FILE       誊写模板 JSON（多文本框 + 缩进）；输入为 .json 文件时自动按模板解析
+                        （.json 输入与 --table/--grid/--vector/--image-mode 互斥）
 
 机器选项:
   --defaults FILE       读取 default.properties（默认自动查找 runtime/default.properties，否则内置默认；
@@ -110,6 +116,7 @@ fn parse_args(args: &[String]) -> Result<(HashMap<String, String>, Vec<String>),
         "table",
         "vector",
         "no-grid",
+        "table-split-whitespace",
         "curve-fit",
         "all-pages",
         "allow-missing",
@@ -147,7 +154,7 @@ fn parse_args(args: &[String]) -> Result<(HashMap<String, String>, Vec<String>),
         "table",
         "cell-gap",
         "no-grid",
-        "bg-alpha",
+        "table-split-whitespace",
         "align",
         "line-height",
         "spacing",
@@ -541,9 +548,31 @@ fn build_job(
         .unwrap_or("")
         .to_ascii_lowercase();
 
+    // 形似路径（含分隔符或已知扩展名）但文件不存在：直接报错。
+    // 否则拼错的文件名会被当成字面文字排版，.json 模板作业会静默退化成一段文字。
+    if let Some(arg) = positional.first() {
+        if arg != "-" && input_path.is_some_and(|p| !p.is_file()) && looks_like_path(arg) {
+            return Err(format!(
+                "输入文件不存在: {arg}（若确实要写这段文字，请去掉扩展名/路径分隔符，或用 `-` 从标准输入读取）"
+            ));
+        }
+    }
+
+    let explicit_mode = ["table", "grid", "vector", "image-mode"]
+        .into_iter()
+        .find(|key| opts.contains_key(*key));
+
     // 直接传入 .json 文件且未带 --template：按誊写模板自动解析，绝不把 JSON 原文当文字渲染
-    if ext == "json" && input_path.is_some_and(|p| p.is_file()) {
-        let path = input_path.expect("checked is_file");
+    if ext == "json" {
+        let label = positional.first().map(String::as_str).unwrap_or("输入");
+        if let Some(mode) = explicit_mode {
+            return Err(format!(
+                "{label} 是誊写模板 JSON，不能与 --{mode} 同时使用（模板已决定排版方式）"
+            ));
+        }
+        let Some(path) = input_path else {
+            return Err(format!("{label} 不是可读取的模板文件"));
+        };
         let tpl = CopyTemplate::load(path).map_err(|e| {
             format!(
                 "JSON 输入 {} 按誊写模板解析失败: {e}（模板 JSON 需包含 items 数组）",
@@ -586,12 +615,29 @@ fn build_job(
         }
         Ok(v)
     };
-    let unit = |key: &str, v: f32| -> Result<f32, String> {
-        if !v.is_finite() || !(0.0..=1.0).contains(&v) {
-            return Err(format!("--{key} 必须在 0..=1 之间: {v}"));
+    // 与模式无关的通用排版参数先统一校验：grid / 图像 / 矢量模式虽然不消费这些值，
+    // 但手误（非法枚举报错、负值）必须在任何模式下都能被发现。
+    if let Some(v) = opts.get("align") {
+        parse_align(v)?;
+    }
+    if opts.contains_key("spacing") {
+        nonneg("spacing", numf("spacing", 0.0)?)?;
+    }
+    if opts.contains_key("line-height") {
+        positive("line-height", numf("line-height", 1.0)?)?;
+    }
+    for key in ["first-indent", "hang-indent"] {
+        if opts.contains_key(key) {
+            nonneg(key, numf(key, 0.0)?)?;
         }
-        Ok(v)
-    };
+    }
+
+    // 表格类输入：docx/xlsx/xlsm/csv/tsv 直接按表格；md 仅当含管道表格时按表格
+    let table_input = matches!(
+        ext.as_str(),
+        "docx" | "xlsx" | "xlsm" | "csv" | "tsv" | "tab"
+    ) || (matches!(ext.as_str(), "md" | "markdown")
+        && input_path.is_some_and(markdown_has_table));
 
     // 显式模式标志优先
     if opts.contains_key("grid") {
@@ -609,12 +655,14 @@ fn build_job(
             font_size: positive("font-size", numf("font-size", 100.0)?)?,
         })));
     }
-    if opts.contains_key("table") || matches!(ext.as_str(), "docx" | "xlsx" | "xlsm") {
+    if opts.contains_key("table") || table_input {
         return Ok(CliJob::Layout(LayoutParams::Table(TableParams {
             page: template,
             cell_gap: nonneg("cell-gap", numf("cell-gap", 0.0)?)?,
             draw_grid: !opts.contains_key("no-grid"),
-            background_alpha: unit("bg-alpha", numf("bg-alpha", 1.0)?)?,
+            // 预留字段：排版引擎未消费，保持默认值
+            background_alpha: 1.0,
+            split_whitespace: opts.contains_key("table-split-whitespace"),
             font_size: positive("font-size", numf("font-size", 95.0)?)?,
             line_height: positive("line-height", numf("line-height", 1.0)?)?,
             align: match opts.get("align") {
@@ -735,6 +783,29 @@ fn build_input(positional: &[String]) -> Result<SourceInput, String> {
             }
         }
     }
+}
+
+/// 已知的「文件型」扩展名：出现这些后缀但文件不存在时按错误处理。
+const FILE_INPUT_EXTS: &[&str] = &[
+    "json", "txt", "md", "markdown", "csv", "tsv", "tab", "docx", "xlsx", "xlsm", "svg", "dxf",
+    "png", "jpg", "jpeg", "bmp", "gif", "tif", "tiff", "webp",
+];
+
+/// 参数看起来像文件路径（含路径分隔符或已知扩展名）。
+fn looks_like_path(arg: &str) -> bool {
+    let ext = Path::new(arg)
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    FILE_INPUT_EXTS.contains(&ext.as_str()) || arg.contains('/') || arg.contains('\\')
+}
+
+/// Markdown 文件是否含管道表格（用于 CLI 自动选择表格模式）。
+fn markdown_has_table(path: &Path) -> bool {
+    std::fs::read_to_string(path)
+        .map(|text| ps_layout::looks_like_markdown_table(&text))
+        .unwrap_or(false)
 }
 
 /// 字库选择键：优先显示名（`title`，样本中唯一），为空时用文件名（不含扩展名）。
@@ -941,11 +1012,17 @@ fn cmd_render(opts: &HashMap<String, String>, positional: &[String]) -> Result<i
     if page_index_arg.is_some() && page_alias_arg.is_some() {
         return Err("--page-index 与 --page 页码不能同时指定".into());
     }
+    // 记录用户实际使用的选项名，报错时不要把小写别名说成 --page-index
+    let page_key = if page_index_arg.is_some() {
+        "--page-index"
+    } else {
+        "--page"
+    };
     let page_sel = match page_index_arg.or(page_alias_arg) {
         Some(v) => Some(
             v.trim()
                 .parse::<usize>()
-                .map_err(|_| format!("--page-index 需要页码整数（从 1 开始）: {v}"))?,
+                .map_err(|_| format!("{page_key} 需要页码整数（从 1 开始）: {v}"))?,
         ),
         None => None,
     };
@@ -955,7 +1032,7 @@ fn cmd_render(opts: &HashMap<String, String>, positional: &[String]) -> Result<i
     }
     if let Some(p) = page_sel {
         if p == 0 {
-            return Err("--page-index 页码从 1 开始: 0 无效".into());
+            return Err(format!("{page_key} 页码从 1 开始: 0 无效"));
         }
     }
 
@@ -980,7 +1057,7 @@ fn cmd_render(opts: &HashMap<String, String>, positional: &[String]) -> Result<i
     if let Some(p) = page_sel {
         if p > page_count {
             return Err(format!(
-                "--page-index {p} 超出范围：共 {page_count} 页（页码从 1 开始）"
+                "{page_key} {p} 超出范围：共 {page_count} 页（页码从 1 开始）"
             ));
         }
     }
@@ -1109,6 +1186,11 @@ fn cmd_sim(opts: &HashMap<String, String>, positional: &[String]) -> Result<(), 
             }
         }
         println!("仿真完成：{firmware:?} 应答 {responses} 行 / 命令 {commands} 条");
+        if responses == 0 {
+            eprintln!(
+                "plotsmith: 警告：{commands} 条命令没有任何应答行，传输可能不支持同步读取（try_read_line）"
+            );
+        }
         Ok::<(), String>(())
     })
 }
@@ -1712,5 +1794,146 @@ mod tests {
         assert!(decode_sim_script(b"G0 X0Y0\nM3S100\n", "a.gcode").is_ok());
         assert!(decode_sim_script(&[0xff, 0xfe, 0x00], "bad.gcode").is_err());
         assert!(decode_sim_script(b"G0\x07X0\n", "ctrl.gcode").is_err());
+    }
+
+    #[test]
+    fn looks_like_path_requires_path_or_known_extension() {
+        assert!(looks_like_path("tpl.json"));
+        assert!(looks_like_path("a/b"));
+        assert!(looks_like_path("C:\\tmp\\x.txt"));
+        assert!(!looks_like_path("你好，世界"));
+        assert!(!looks_like_path("Hello 123"));
+    }
+
+    /// 临时目录里写一个文件，返回路径（测试并行安全：目录名带用例名）。
+    fn temp_file(name: &str, body: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("plotsmith-cli-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(name);
+        std::fs::write(&path, body).unwrap();
+        path
+    }
+
+    #[test]
+    fn missing_file_path_is_an_error_not_literal_text() {
+        let opts = HashMap::new();
+        let arg = "definitely-missing-tpl.json".to_string();
+        let err = build_job(&opts, std::slice::from_ref(&arg), PageTemplate::default())
+            .err()
+            .expect("应报错");
+        assert!(err.contains("输入文件不存在"), "{err}");
+        // 纯文字仍按字面排版（不因「看起来像文件」而误伤）
+        let opts = HashMap::new();
+        let text = "你好".to_string();
+        assert!(build_job(&opts, std::slice::from_ref(&text), PageTemplate::default()).is_ok());
+    }
+
+    #[test]
+    fn json_template_rejects_explicit_layout_mode() {
+        let path = temp_file("conflict.json", "{\"items\":[]}");
+        let mut opts = HashMap::new();
+        opts.insert("table".to_string(), "true".to_string());
+        let arg = path.to_string_lossy().to_string();
+        let err = build_job(&opts, &[arg], PageTemplate::default())
+            .err()
+            .expect("应报错");
+        assert!(err.contains("不能与 --table 同时使用"), "{err}");
+    }
+
+    #[test]
+    fn common_params_are_validated_in_every_mode() {
+        // grid 模式不消费 align/spacing/line-height，但手误必须被发现
+        let mut opts = HashMap::new();
+        opts.insert("grid".to_string(), "true".to_string());
+        opts.insert("align".to_string(), "bogus".to_string());
+        let text = "A".to_string();
+        let err = build_job(&opts, std::slice::from_ref(&text), PageTemplate::default())
+            .err()
+            .expect("应报错");
+        assert!(err.contains("未知对齐"), "{err}");
+
+        let mut opts = HashMap::new();
+        opts.insert("grid".to_string(), "true".to_string());
+        opts.insert("line-height".to_string(), "-1".to_string());
+        let err = build_job(&opts, std::slice::from_ref(&text), PageTemplate::default())
+            .err()
+            .expect("应报错");
+        assert!(err.contains("必须大于 0"), "{err}");
+
+        let mut opts = HashMap::new();
+        opts.insert("grid".to_string(), "true".to_string());
+        opts.insert("spacing".to_string(), "-0.5".to_string());
+        let err = build_job(&opts, std::slice::from_ref(&text), PageTemplate::default())
+            .err()
+            .expect("应报错");
+        assert!(err.contains("不能为负数"), "{err}");
+    }
+
+    #[test]
+    fn bg_alpha_option_is_gone() {
+        // 该参数从未影响排版，现已移除，避免「校验了却不生效」
+        let err = parse_args(&args(&["render", "in.txt", "--bg-alpha", "2"])).unwrap_err();
+        assert!(err.contains("未知参数 --bg-alpha"), "{err}");
+    }
+
+    #[test]
+    fn table_split_whitespace_is_opt_in_flag() {
+        let path = temp_file("split.txt", "姓名 分数\n张三 95\n");
+        let mut opts = HashMap::new();
+        opts.insert("table".to_string(), "true".to_string());
+        opts.insert("table-split-whitespace".to_string(), "true".to_string());
+        let arg = path.to_string_lossy().to_string();
+        match build_job(&opts, std::slice::from_ref(&arg), PageTemplate::default()).unwrap() {
+            CliJob::Layout(LayoutParams::Table(p)) => assert!(p.split_whitespace),
+            _ => panic!("应进入表格模式"),
+        }
+        // 默认不带该开关：保持「每行一列」
+        let mut plain = HashMap::new();
+        plain.insert("table".to_string(), "true".to_string());
+        match build_job(&plain, std::slice::from_ref(&arg), PageTemplate::default()).unwrap() {
+            CliJob::Layout(LayoutParams::Table(p)) => assert!(!p.split_whitespace),
+            _ => panic!("应进入表格模式"),
+        }
+        // 布尔标志本身也要被 parse_args 认识
+        let (parsed, _) = parse_args(&args(&[
+            "render",
+            "in.txt",
+            "--table",
+            "--table-split-whitespace",
+        ]))
+        .unwrap();
+        assert_eq!(
+            parsed.get("table-split-whitespace").map(String::as_str),
+            Some("true")
+        );
+    }
+
+    #[test]
+    fn page_alias_error_uses_the_option_the_user_typed() {
+        let mut opts = HashMap::new();
+        opts.insert("page".to_string(), "abc".to_string());
+        let err = cmd_render(&opts, &[]).unwrap_err();
+        assert!(err.contains("--page 需要页码整数"), "{err}");
+        let mut opts = HashMap::new();
+        opts.insert("page-index".to_string(), "abc".to_string());
+        let err = cmd_render(&opts, &[]).unwrap_err();
+        assert!(err.contains("--page-index 需要页码整数"), "{err}");
+    }
+
+    #[test]
+    fn markdown_with_table_is_detected_for_auto_table_mode() {
+        let md = temp_file("auto.md", "前言\n\n| a | b |\n| --- | --- |\n| 1 | 2 |\n");
+        assert!(markdown_has_table(&md));
+        let plain = temp_file("plain.md", "# 标题\n\n这是一段普通说明，没有表格。\n");
+        assert!(!markdown_has_table(&plain));
+        // .md 无表格 → 仍按文字排版
+        let opts = HashMap::new();
+        let arg = plain.to_string_lossy().to_string();
+        let job = build_job(&opts, &[arg], PageTemplate::default()).unwrap();
+        assert!(matches!(job, CliJob::Layout(LayoutParams::Text(_))));
+        // .md 含表格 → 自动表格
+        let arg = md.to_string_lossy().to_string();
+        let job = build_job(&opts, &[arg], PageTemplate::default()).unwrap();
+        assert!(matches!(job, CliJob::Layout(LayoutParams::Table(_))));
     }
 }

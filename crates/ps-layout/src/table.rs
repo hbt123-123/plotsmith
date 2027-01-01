@@ -23,19 +23,39 @@ pub struct TableData {
     pub paragraphs: Vec<String>,
 }
 
-/// 去掉 Markdown 行首尾的竖线后按 `|` 拆列。
+/// 按「未转义的竖线」拆列：单元格内的 `\|` 表示字面竖线。
+///
+/// 行首/行尾的分隔竖线会产生空单元，这里一并去掉（GFM 的 `| a | b |` 与 `a | b` 等价）。
 fn split_markdown_row(line: &str) -> Vec<String> {
-    let mut t = line.trim();
-    if let Some(rest) = t.strip_prefix('|') {
-        t = rest;
+    let t = line.trim();
+    let mut cells: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut chars = t.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            // 转义竖线：不能当作分隔符，还原为字面 `|`
+            '\\' if chars.peek() == Some(&'|') => {
+                cur.push('|');
+                chars.next();
+            }
+            '|' => {
+                cells.push(cur.trim().to_string());
+                cur.clear();
+            }
+            other => cur.push(other),
+        }
     }
-    if let Some(rest) = t.strip_suffix('|') {
-        t = rest;
+    cells.push(cur.trim().to_string());
+    if t.starts_with('|') && cells.len() > 1 && cells.first().is_some_and(|c| c.is_empty()) {
+        cells.remove(0);
     }
-    t.split('|').map(|c| c.trim().replace("\\|", "|")).collect()
+    if t.ends_with('|') && cells.len() > 1 && cells.last().is_some_and(|c| c.is_empty()) {
+        cells.pop();
+    }
+    cells
 }
 
-/// 是否为 Markdown 表格分隔行（如 `| --- | :---: |`）。
+/// 是否为 Markdown 表格分隔行（如 `| --- | :---: |`，也接受紧凑写法 `|-|-|`）。
 fn is_markdown_separator(line: &str) -> bool {
     let t = line.trim();
     if !t.contains('-') {
@@ -50,12 +70,23 @@ fn is_markdown_separator(line: &str) -> bool {
     !cells.is_empty()
         && cells.iter().all(|cell| {
             let c = cell.trim();
-            if c.len() < 3 {
-                return false;
-            }
+            // GFM 只要求每个分隔单元至少一个 `-`（`:-:`、`--` 都合法）
             let core = c.trim_matches(':');
             !core.is_empty() && core.chars().all(|ch| ch == '-')
         })
+}
+
+/// 文本是否像 Markdown 管道表格：至少两行含竖线，且存在分隔行。
+///
+/// 供命令行按内容自动选择表格模式（`.md` 里没有表格时仍按文字排版）。
+pub fn looks_like_markdown_table(text: &str) -> bool {
+    let lines: Vec<&str> = text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    let pipe_rows = lines.iter().filter(|l| l.contains('|')).count();
+    pipe_rows >= 2 && lines.iter().any(|l| is_markdown_separator(l))
 }
 
 /// 简单 CSV 行拆分：支持 `"..."` 包裹与 `""` 转义。
@@ -86,13 +117,20 @@ fn split_csv_row(line: &str) -> Vec<String> {
 }
 
 impl TableData {
-    /// 从文本解析表格（自动识别 Markdown 管道表格、TSV、CSV 与空白分列）。
+    /// 从文本解析表格（自动识别 Markdown 管道表格、TSV、CSV；纯文本按每行一列）。
     ///
-    /// - Markdown：`| a | b |` + `| --- | --- |` 分隔行，去掉分隔行与首尾竖线；
+    /// - Markdown：`| a | b |` + `| --- | --- |`（或 `|-|-|`）分隔行，去掉分隔行与首尾竖线，
+    ///   单元格内的 `\|` 视为字面竖线；混合文档只取含竖线的行，正文段落不参与拆列；
     /// - TSV：按制表符分列；
     /// - CSV：按逗号分列（支持双引号包裹与 `""` 转义）；
-    /// - 其它文本：按空白分列（单列时保留整行）。
+    /// - 其它文本：默认**每行一列**（保持 0.1.10 之前的既有行为），
+    ///   需要按空白分列时用 [`Self::from_delimited_with`] 显式开启。
     pub fn from_delimited(text: &str) -> Self {
+        Self::from_delimited_with(text, false)
+    }
+
+    /// 与 [`Self::from_delimited`] 相同，但可显式开启「纯文本按空白分列」。
+    pub fn from_delimited_with(text: &str, split_whitespace: bool) -> Self {
         let lines: Vec<&str> = text
             .lines()
             .map(str::trim)
@@ -102,9 +140,11 @@ impl TableData {
         let markdown_sep = lines.iter().any(|l| is_markdown_separator(l));
         let all_pipe = !lines.is_empty() && lines.iter().all(has_pipe);
         let rows: Vec<Vec<String>> = if markdown_sep || all_pipe {
+            // 只把含竖线的行当作表格行：Markdown 文档里表格之外的正文段落
+            // 不应被塞成一列表格行（否则列宽按列数均分会把正文压成窄条）
             lines
                 .iter()
-                .filter(|l| !is_markdown_separator(l))
+                .filter(|l| has_pipe(l) && !is_markdown_separator(l))
                 .map(|l| split_markdown_row(l))
                 .collect()
         } else if lines.iter().any(|l| l.contains('\t')) {
@@ -114,7 +154,7 @@ impl TableData {
                 .collect()
         } else if lines.iter().any(|l| l.contains(',')) {
             lines.iter().map(|l| split_csv_row(l)).collect()
-        } else {
+        } else if split_whitespace {
             lines
                 .iter()
                 .map(|l| {
@@ -125,6 +165,8 @@ impl TableData {
                     }
                 })
                 .collect()
+        } else {
+            lines.iter().map(|l| vec![l.to_string()]).collect()
         };
         Self {
             rows,
@@ -492,10 +534,22 @@ mod tests {
             cell_gap: 0.0,
             draw_grid: true,
             background_alpha: 1.0,
+            split_whitespace: false,
             font_size: 90.0,
             line_height: 1.0,
             align: Align::Left,
         }
+    }
+
+    #[test]
+    fn looks_like_markdown_table_detects_only_real_tables() {
+        assert!(looks_like_markdown_table(
+            "前言\n\n| a | b |\n| --- | --- |\n| 1 | 2 |"
+        ));
+        assert!(!looks_like_markdown_table(
+            "# 标题\n\n普通文字 a|b\n\n---\n"
+        ));
+        assert!(!looks_like_markdown_table("只有一行 | 竖线"));
     }
 
     #[test]
@@ -517,31 +571,84 @@ mod tests {
         // 不应把整个文件拖入“按竖线拆列”模式（否则列全部丢失）
         let txt = "姓名 分数\n张三 95\n----\n备注 说明";
         let data = TableData::from_delimited(txt);
+        // 默认不按空白分列：每行一列，与 0.1.10 之前的行为一致
         assert_eq!(
             data.rows,
             vec![
-                vec!["姓名".to_string(), "分数".to_string()],
-                vec!["张三".to_string(), "95".to_string()],
+                vec!["姓名 分数".to_string()],
+                vec!["张三 95".to_string()],
                 vec!["----".to_string()],
-                vec!["备注".to_string(), "说明".to_string()],
+                vec!["备注 说明".to_string()],
             ]
         );
         // 无竖线的分隔行 `--- ---` 同样不触发 Markdown 模式
         let txt2 = "a b\n--- ---\n1 2";
         let data2 = TableData::from_delimited(txt2);
-        assert_eq!(data2.rows[1], vec!["---".to_string(), "---".to_string()]);
-        assert_eq!(data2.rows[2], vec!["1".to_string(), "2".to_string()]);
+        assert_eq!(data2.cols(), 1);
+        assert_eq!(data2.rows[1], vec!["--- ---".to_string()]);
     }
 
     #[test]
-    fn csv_quotes_and_whitespace_columns() {
+    fn whitespace_split_is_opt_in() {
+        let txt = "姓名 分数\n张三 95";
+        // 默认保持既有行为：整行一列
+        let def = TableData::from_delimited(txt);
+        assert_eq!(def.cols(), 1);
+        assert_eq!(def.rows[0], vec!["姓名 分数".to_string()]);
+        // 显式开启后才按空白分列
+        let split = TableData::from_delimited_with(txt, true);
+        assert_eq!(split.rows[0], vec!["姓名".to_string(), "分数".to_string()]);
+        assert_eq!(split.rows[1], vec!["张三".to_string(), "95".to_string()]);
+    }
+
+    #[test]
+    fn markdown_escaped_pipe_stays_in_cell() {
+        let md = "| 表达式 | 说明 |\n| --- | --- |\n| a \\| b | 按位或 |";
+        let data = TableData::from_delimited(md);
+        assert_eq!(data.cols(), 2);
+        assert_eq!(
+            data.rows[1],
+            vec!["a | b".to_string(), "按位或".to_string()]
+        );
+    }
+
+    #[test]
+    fn markdown_compact_separator_is_skipped() {
+        // 紧凑写法 `|-|-|`、`|:-|--:|` 都是合法 GFM 分隔行，不能当数据行画出
+        let md = "| 姓名 | 分数 |\n|-|-|\n| 张三 | 95 |";
+        let data = TableData::from_delimited(md);
+        assert_eq!(
+            data.rows,
+            vec![
+                vec!["姓名".to_string(), "分数".to_string()],
+                vec!["张三".to_string(), "95".to_string()]
+            ]
+        );
+        let md2 = "| a | b |\n|:-|--:|\n| 1 | 2 |";
+        let data2 = TableData::from_delimited(md2);
+        assert_eq!(data2.rows.len(), 2);
+        assert_eq!(data2.rows[1], vec!["1".to_string(), "2".to_string()]);
+    }
+
+    #[test]
+    fn markdown_mixed_document_keeps_only_table_rows() {
+        // 表格之外的正文段落不应变成单列的行/挤占列宽
+        let md = "下面是一张表：\n\n| 姓名 | 分数 |\n| --- | --- |\n| 张三 | 95 |\n\n以上。";
+        let data = TableData::from_delimited(md);
+        assert_eq!(
+            data.rows,
+            vec![
+                vec!["姓名".to_string(), "分数".to_string()],
+                vec!["张三".to_string(), "95".to_string()]
+            ]
+        );
+    }
+
+    #[test]
+    fn csv_quotes_and_commas() {
         let csv = "姓名,备注\n张三,\"甲,乙\"";
         let data = TableData::from_delimited(csv);
         assert_eq!(data.rows[1], vec!["张三".to_string(), "甲,乙".to_string()]);
-        let txt = "姓名 分数\n张三 95";
-        let data = TableData::from_delimited(txt);
-        assert_eq!(data.rows[0], vec!["姓名".to_string(), "分数".to_string()]);
-        assert_eq!(data.rows[1], vec!["张三".to_string(), "95".to_string()]);
     }
 
     #[test]

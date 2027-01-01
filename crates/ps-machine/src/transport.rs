@@ -19,12 +19,12 @@ pub trait Transport: Send + std::any::Any {
     /// 写入裸字节（Grbl 软复位 0x18、状态查询 `?` 等）。
     async fn write_bytes(&mut self, bytes: &[u8]) -> io::Result<()>;
 
-    /// 立即取出已排队的应答行（内存仿真传输支持；默认无）。
+    /// 立即取出已排队的应答行（非阻塞）。
     ///
     /// 用于命令行仿真器逐行高速回放：写入后同步排空的应答无需再等待超时。
-    fn try_read_line(&mut self) -> Option<String> {
-        None
-    }
+    /// 这是**必需实现**（没有默认实现）：不支持同步读取的传输必须显式返回
+    /// `None` 并说明原因，避免新传输被忘记实现时静默「应答 0 行」。
+    fn try_read_line(&mut self) -> Option<String>;
 }
 
 #[cfg(feature = "serial")]
@@ -86,6 +86,11 @@ mod serial_impl {
         async fn write_bytes(&mut self, bytes: &[u8]) -> io::Result<()> {
             self.stream.write_all(bytes).await?;
             self.stream.flush().await
+        }
+
+        /// 串口没有可用的非阻塞读缓冲，显式返回 None（仿真回放只用于内存传输）。
+        fn try_read_line(&mut self) -> Option<String> {
+            None
         }
     }
 }

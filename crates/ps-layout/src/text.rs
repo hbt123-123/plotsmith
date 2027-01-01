@@ -10,7 +10,7 @@
 //! | `advance = bbox宽 + max(0, minX) + 标点加宽` | `advance = bbox宽 + max(0, 本地minX)`，另加字间距；字间距非负时至少保留 `min_safe_gap(字高)`（约 13% 字高，默认页/95% 字号约 1.26mm）的安全间隙，避免相邻字形贴边重叠 |
 //! | 基线 `行顶 + rowHeight/4*3*baseLine`（baseLine=1） | `baseline = top + row*row_height + row_height*0.75` |
 //! | 换行：`x + advance > right` 且非「行尾禁则」标点（或前一字为禁则标点） | 同左 |
-//! | 空格/制表/缺字：`rowHeight * fontSize% * 0.3` | 同左；缺字额外画占位框标出缺失位置 |
+//! | 空格/制表/缺字：`rowHeight * fontSize% * 0.3` | 同左，且同样不小于最小安全字距；缺字额外画占位框标出缺失位置 |
 //! | 行对齐 `Left/Center/Right/Disperse` | `Left/Center/Right`（`Align` 枚举） |
 //!
 //! 差异：原实现以像素（`mm2px`）运算后在导出时换回 mm；本引擎直接用 mm，数值等价。
@@ -272,8 +272,9 @@ pub fn layout_text_with_policy(
                 // 非负字间距至少保留按字高推导的安全间隙，避免字形贴边重叠
                 (*advance, spacing.max(min_glyph_gap))
             }
-            // 空格/制表/缺字沿用固定前进量 + 用户字间距（不额外加安全间隙）
-            None => (space_advance, spacing),
+            // 空格/制表/缺字：固定前进量 + 字间距，且同样不小于安全间隙，
+            // 保证「字间距 0~安全字距等效」对含空格的文本也成立
+            None => (space_advance, spacing.max(min_glyph_gap)),
         };
         let cell = advance + trailing_gap;
 
@@ -626,25 +627,48 @@ mod tests {
     #[test]
     fn missing_glyph_and_space_only_advance() {
         let font = test_font();
-        // "A ZA"：A 前进1.0+安全间隙1.3=2.3；空格与缺字 Z 各前进 0.3*10 = 3mm
+        // "A ZA"：A 前进1.0+安全间隙1.3=2.3；空格与缺字 Z 各前进 0.3*10+1.3 = 4.3mm
         let art = layout_text("A ZA", &params(120.0, 110.0), &font).unwrap();
         let b = bboxes(&art);
         // A、Z 的占位框、A：空格不落笔；缺字 Z 画占位框并被记录
         assert_eq!(b.len(), 3);
-        assert!((b[0].0 - 10.0).abs() < 1e-9); // A: 10..11，然后间隙1.3+空格3+缺字3
+        assert!((b[0].0 - 10.0).abs() < 1e-9); // A: 10..11，然后间隙1.3+空格4.3+缺字4.3
         assert!(
-            (b[1].0 - 15.72).abs() < 1e-9,
+            (b[1].0 - 17.02).abs() < 1e-9,
             "Z placeholder min_x={}",
             b[1].0
         );
-        assert!(b[1].2 < 18.3);
-        assert!((b[2].0 - 18.3).abs() < 1e-9, "Z后A min_x={}", b[2].0);
+        assert!(b[1].2 < 20.9);
+        assert!((b[2].0 - 20.9).abs() < 1e-9, "Z后A min_x={}", b[2].0);
         assert_eq!(art.missing_glyphs, vec!['Z']);
         // 占位框为闭合矩形
         assert!(art.pages[0]
             .strokes
             .iter()
             .any(|s| s.closed && s.points.len() == 4));
+    }
+
+    #[test]
+    fn spacing_below_safe_gap_is_equivalent_for_text_with_spaces() {
+        let font = test_font();
+        let base = params(120.0, 110.0);
+        let a = bboxes(&layout_text("A A A", &base, &font).unwrap());
+        // 设定值小于安全间隙（1.3mm）时，含空格文本也应与 0 完全相同
+        let mut near = base.clone();
+        near.letter_spacing = 1.2;
+        let b = bboxes(&layout_text("A A A", &near, &font).unwrap());
+        assert_eq!(a.len(), b.len());
+        for (x, y) in a.iter().zip(b.iter()) {
+            assert!(
+                (x.0 - y.0).abs() < 1e-9 && (x.2 - y.2).abs() < 1e-9,
+                "字间距低于安全间隙不应改变排版: {x:?} vs {y:?}"
+            );
+        }
+        // 超过安全间隙时按设定值放大
+        let mut wide = base;
+        wide.letter_spacing = 3.0;
+        let c = bboxes(&layout_text("A A A", &wide, &font).unwrap());
+        assert!(c[1].0 > a[1].0 + 1.0, "更大的字间距应生效: {:?}", c[1]);
     }
 
     #[test]

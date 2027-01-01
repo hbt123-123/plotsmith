@@ -20,7 +20,7 @@ use ps_core::{
 use ps_font::{FontLibrary, Gfont};
 
 pub use grid::{layout_grid, layout_grid_artwork, layout_grid_with, GridLine};
-pub use table::{layout_table, layout_table_with, TableData};
+pub use table::{layout_table, layout_table_with, looks_like_markdown_table, TableData};
 pub use template::{
     layout_template, layout_template_with, CopyTemplate, Indent, IndentKind, TextItem,
 };
@@ -276,7 +276,7 @@ impl LayoutService {
                 ));
             }
             let text = String::from_utf8_lossy(&bytes);
-            data = TableData::from_delimited(&text);
+            data = TableData::from_delimited_with(&text, params.split_whitespace);
         }
         if data.is_blank() {
             return Err(Error::InvalidData(

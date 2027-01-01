@@ -142,36 +142,38 @@ pub const TEMPLATE_EDGE_INSET: f64 = 0.5;
 
 impl CopyTemplate {
     /// 读取并校验模板 JSON：要求顶层为对象且包含 `items` 数组，每个条目需有 `text` 字段。
+    ///
+    /// 解析/结构错误一律用 [`Error::InvalidData`]（用户写错了 JSON），不用「存储错误」，
+    /// 避免把语法问题误报成磁盘故障。
     pub fn load(path: &Path) -> Result<Self> {
         let bytes = std::fs::read(path)?;
         let value: serde_json::Value = serde_json::from_slice(&bytes)
-            .map_err(|e| Error::Storage(format!("模板解析失败: {e}")))?;
+            .map_err(|e| Error::InvalidData(format!("模板 JSON 语法错误: {e}")))?;
         let Some(obj) = value.as_object() else {
-            return Err(Error::Storage("模板解析失败：顶层必须是 JSON 对象".into()));
+            return Err(Error::InvalidData("模板 JSON 顶层必须是对象".into()));
         };
         let Some(items) = obj.get("items") else {
-            return Err(Error::Storage(
-                "模板解析失败：缺少 items 字段（文本框数组）".into(),
+            return Err(Error::InvalidData(
+                "模板 JSON 缺少 items 字段（文本框数组）".into(),
             ));
         };
         let Some(items) = items.as_array() else {
-            return Err(Error::Storage(
-                "模板解析失败：fields.items 必须是数组".into(),
-            ));
+            return Err(Error::InvalidData("模板 JSON 的 items 必须是数组".into()));
         };
         for (i, item) in items.iter().enumerate() {
             let Some(item_obj) = item.as_object() else {
-                return Err(Error::Storage(format!(
-                    "模板解析失败：items[{i}] 必须是对象"
+                return Err(Error::InvalidData(format!(
+                    "模板 JSON 的 items[{i}] 必须是对象"
                 )));
             };
             if !item_obj.get("text").is_some_and(|v| v.is_string()) {
-                return Err(Error::Storage(format!(
-                    "模板解析失败：items[{i}] 缺少 text 字符串字段"
+                return Err(Error::InvalidData(format!(
+                    "模板 JSON 的 items[{i}] 缺少 text 字符串字段"
                 )));
             }
         }
-        serde_json::from_value(value).map_err(|e| Error::Storage(format!("模板解析失败: {e}")))
+        serde_json::from_value(value)
+            .map_err(|e| Error::InvalidData(format!("模板 JSON 字段类型错误: {e}")))
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {

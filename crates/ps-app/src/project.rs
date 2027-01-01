@@ -372,6 +372,7 @@ impl ProjectTabState {
                         cell_gap: self.table_cell_gap,
                         draw_grid: self.table_draw_grid,
                         background_alpha: 1.0,
+                        split_whitespace: false,
                         font_size: self.table_font_size,
                         line_height: self.table_line_height,
                         align: self.table_align,

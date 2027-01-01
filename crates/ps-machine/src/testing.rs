@@ -547,3 +547,19 @@ impl MockTransport {
         any.downcast_ref::<T>()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `try_read_line` 必须把 `write_line` 同步排队的应答原样取出，
+    /// 且没有应答时立即返回 None（命令行仿真器据此判断是否需要告警）。
+    #[tokio::test]
+    async fn try_read_line_drains_queued_responses() {
+        let mut transport = MockTransport::grbl();
+        assert_eq!(transport.try_read_line(), None);
+        transport.write_line("G0 X0 Y0").await.unwrap();
+        assert_eq!(transport.try_read_line().as_deref(), Some("ok"));
+        assert_eq!(transport.try_read_line(), None);
+    }
+}

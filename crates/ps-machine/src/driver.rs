@@ -994,6 +994,10 @@ mod tests {
         async fn write_bytes(&mut self, bytes: &[u8]) -> std::io::Result<()> {
             self.inner.write_bytes(bytes).await
         }
+
+        fn try_read_line(&mut self) -> Option<String> {
+            self.inner.try_read_line()
+        }
     }
 
     #[tokio::test]
