@@ -13,7 +13,6 @@ use std::collections::HashMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::time::Duration;
 
 use ps_app::AppService;
 use ps_core::{
@@ -40,7 +39,7 @@ fn print_help() {
   fonts <dir>                             列出字库目录中的 .gfont
   gcode <输入> -o <out.gcode>             生成 G-code
   render <输入> -o <out.png>              渲染 PNG 预览
-  sim [文件] [--firmware grbl]            用协议仿真器逐行应答（验证命令文本）
+  sim [文件] [--firmware grbl] [--quiet]  用协议仿真器逐行应答（验证命令文本）
   send <file.gcode> --port COM7           经串口下发（需 --features serial 构建）
   selfcheck [--runtime-dir DIR]           资源与功能自检
   update [--check]                        检查并安装新版本（更新源指向 Git 仓库 Release）
@@ -49,46 +48,54 @@ fn print_help() {
 输入:
   文件路径 | `-` 从标准输入读取 | 其它字符串按字面文本处理
   按扩展名自动选择模式：png/jpg/bmp/gif/tif/webp→图像，svg/dxf→矢量，
-  docx/xlsx→表格（仅红字），其余→文字。也可用下方标志显式指定。
+  docx/xlsx/xlsm→表格（仅红字），json→誊写模板，其余→文字。也可用下方标志显式指定。
 
 排版选项（gcode / render 共用）:
   --font-dir DIR        字库目录（默认自动查找 ./gcodeFonts、runtime/gcodeFonts）
   --font NAME           指定字库（名称 / 标题 / 文件名片段）
   --font-text           使用字库回退模式（FontText：逐字找可用字库）
   --page-size WxH       页面尺寸 mm（默认 209x296；--page WxH 为兼容别名）
-  --left/--right/--top/--bottom MM   页边距（默认 31.8/31.8/25.4/25.4）
-  --font-size PCT       字号百分比（默认 95）
-  --line-height K       行高倍率（1.0 ≈ 10mm 行高，默认 1.0）
-  --spacing MM          字间距 mm（默认 0）
-  --align left|center|right|disperse 行对齐（默认 center）
-  --first-indent MM / --hang-indent MM   首行 / 悬挂缩进
+  --left/--right/--top/--bottom MM   页边距（默认 31.8/31.8/25.4/25.4，不能为负）
+  --font-size PCT       字号百分比（默认 95，须 > 0）
+  --line-height K       行高倍率（1.0 ≈ 10mm 行高，默认 1.0，须 > 0）
+  --spacing MM          字间距 mm（默认 0，不能为负；实际字距 = max(设定值, 最小安全字距)，
+                        最小安全字距约为字高的 13%，默认页/95% 字号约 1.26mm）
+  --align left|center|right|disperse 行对齐（默认 center；非法值报错）
+  --first-indent MM / --hang-indent MM   首行 / 悬挂缩进（不能为负）
 
 模式选项（显式覆盖自动检测）:
   --grid                格子排版：--rows N --cols N --row-gap MM --col-gap MM
   --table               表格排版：--cell-gap MM --no-grid --bg-alpha K
+                        （支持 docx/xlsx/xlsm/txt/md/csv/tsv；Markdown 管道表格按列解析）
   --image-mode MODE     图像矢量化：edge|thinning|squiggle|lines
                         edge: --threshold 0..1 --turd N --thin --thin-thr 0..255
                         thinning: --smooth N --simplify PX --thin 0..255
                         squiggle: --lines-per-mm N --strength PX --detail PX --smooth PX --min/--max 0..255
                         lines: --lines-per-mm N --thin 0..255 --scan-mode horizontal|vertical|contour
                         共用: --max-size PX
-  --vector              矢量导入：--simplify MM --curve-fit
-  --template FILE       誊写模板 JSON（多文本框 + 缩进）
+  --vector              矢量导入：--simplify MM（不能为负） --curve-fit
+  --template FILE       誊写模板 JSON（多文本框 + 缩进）；输入为 .json 文件时自动按模板解析
 
 机器选项:
-  --defaults FILE       读取 default.properties（默认自动查找 runtime/default.properties，否则内置默认）
+  --defaults FILE       读取 default.properties（默认自动查找 runtime/default.properties，否则内置默认；
+                        显式指定但文件不存在或解析失败时报错）
   --firmware grbl|marlin|kat|ebb     覆盖固件方言
   --feed N / --jog N    覆盖走线 / 点动速度（mm/min）
   --start-gcode CODE / --end-gcode CODE   自定义起止代码（`;` 分隔多条）
 
 render 选项:
-  --width PX / --height PX           输出图尺寸（默认 900x1200）
+  --width PX / --height PX           输出图尺寸（默认 900x1200；须为 1..16384 的正整数）
   --page-index N                     导出第 N 页（1 起；--page N 为兼容别名）
   --all-pages                        逐页导出全部页面（输出名追加 _p1/_p2…）
 
+sim 选项:
+  --quiet                            只打印摘要（不逐行输出 >>> / <<<）
+
 说明:
-  - 缺字不再静默跳过：stderr 打印缺字清单并以退出码 3 结束（加 --allow-missing 可仅告警）；
-  - --font-text 回退时优先使用 --font 指定的主字库，全角标点只按相同码位回退。"
+  - 缺字不再静默跳过：stderr 打印缺字清单并以退出码 3 结束（加 --allow-missing 可仅告警），
+    缺字位置在预览/PNG 中以占位框标出；
+  - --font-text 回退时优先使用 --font 指定的主字库，全角标点只按相同码位回退；
+  - 最小安全字距约为字高的 13%（默认页/95% 字号约 1.26mm），字间距 0~1.26mm 等效。"
     );
 }
 
@@ -107,6 +114,7 @@ fn parse_args(args: &[String]) -> Result<(HashMap<String, String>, Vec<String>),
         "all-pages",
         "allow-missing",
         "check",
+        "quiet",
     ];
     const KNOWN_OPTS: &[&str] = &[
         "defaults",
@@ -168,6 +176,7 @@ fn parse_args(args: &[String]) -> Result<(HashMap<String, String>, Vec<String>),
         "check",
         "all-pages",
         "allow-missing",
+        "quiet",
         "help",
     ];
     let mut opts = HashMap::new();
@@ -223,13 +232,15 @@ fn first_existing(candidates: &[PathBuf]) -> Option<PathBuf> {
     candidates.iter().find(|p| p.exists()).cloned()
 }
 
-/// 默认值：`--defaults` 优先；否则自动查找 `runtime/default.properties`；再否则内置默认。
-fn load_defaults(opts: &HashMap<String, String>) -> Defaults {
+/// 默认值：`--defaults` 优先（显式指定必须存在且可解析）；否则自动查找
+/// `runtime/default.properties`；再否则内置默认。
+fn load_defaults(opts: &HashMap<String, String>) -> Result<Defaults, String> {
     if let Some(path) = opts.get("defaults") {
-        match Defaults::load(Path::new(path)) {
-            Ok(d) => return d,
-            Err(e) => eprintln!("plotsmith: 读取默认值 {path} 失败（改用内置默认）: {e}"),
+        let p = Path::new(path);
+        if !p.is_file() {
+            return Err(format!("--defaults 指定的文件不存在: {path}"));
         }
+        return Defaults::load(p).map_err(|e| format!("读取默认值 {path} 失败: {e}"));
     }
     let exe_dir = std::env::current_exe()
         .ok()
@@ -243,10 +254,10 @@ fn load_defaults(opts: &HashMap<String, String>) -> Defaults {
         candidates.push(dir.join("runtime/default.properties"));
         candidates.push(dir.join("../../../runtime/default.properties"));
     }
-    match first_existing(&candidates) {
+    Ok(match first_existing(&candidates) {
         Some(path) => Defaults::load(&path).unwrap_or_else(|_| Defaults::builtin()),
         None => Defaults::builtin(),
-    }
+    })
 }
 
 fn find_font_dir(opts: &HashMap<String, String>) -> Option<PathBuf> {
@@ -289,12 +300,15 @@ fn find_font_dir(opts: &HashMap<String, String>) -> Option<PathBuf> {
     first_existing(&candidates)
 }
 
-fn parse_align(text: &str) -> Align {
+fn parse_align(text: &str) -> Result<Align, String> {
     match text.trim().to_ascii_lowercase().as_str() {
-        "left" => Align::Left,
-        "right" => Align::Right,
-        "disperse" => Align::Disperse,
-        _ => Align::Center,
+        "left" => Ok(Align::Left),
+        "center" => Ok(Align::Center),
+        "right" => Ok(Align::Right),
+        "disperse" => Ok(Align::Disperse),
+        other => Err(format!(
+            "未知对齐 `{other}`（可选 left / center / right / disperse）"
+        )),
     }
 }
 
@@ -305,7 +319,7 @@ fn parse_firmware(text: &str) -> Result<Firmware, String> {
 
 /// 组装应用与排版参数。
 fn build_app(opts: &HashMap<String, String>) -> Result<(AppService, PageTemplate), String> {
-    let defaults = load_defaults(opts);
+    let defaults = load_defaults(opts)?;
     let mut app = AppService::with_defaults(&defaults);
 
     if let Some(fw) = opts.get("firmware") {
@@ -382,28 +396,38 @@ fn build_app(opts: &HashMap<String, String>) -> Result<(AppService, PageTemplate
         }
     }
 
-    // 页面模板：--page-size 为明确命名，--page WxH 保留为兼容别名。
+    // 页面模板：--page-size 优先；--page 为兼容别名（WxH 为页面尺寸，纯整数留给 render 页码）
     let mut template = PageTemplate::default();
-    if let Some(spec) = opts.get("page-size") {
-        let Some((w, h)) = spec.split_once(['x', 'X', '*']) else {
-            return Err(format!("--page-size 格式应为 WxH（如 209x296）: {spec}"));
+    let page_size_from_alias = opts
+        .get("page")
+        .filter(|v| v.contains(['x', 'X', '*']))
+        .cloned();
+    if let (Some(a), Some(b)) = (opts.get("page-size"), page_size_from_alias.as_ref()) {
+        if a != b {
+            return Err(format!(
+                "--page-size {a} 与 --page {b} 冲突；只需指定一个页面尺寸"
+            ));
+        }
+    }
+    let page_size = opts.get("page-size").cloned().or(page_size_from_alias);
+    if let Some(page) = page_size {
+        let Some((w, h)) = page.split_once(['x', 'X', '*']) else {
+            return Err(format!("--page-size 格式应为 WxH（如 209x296）: {page}"));
         };
         template.width = w.parse().map_err(|_| format!("无效页宽: {w}"))?;
         template.height = h.parse().map_err(|_| format!("无效页高: {h}"))?;
-    }
-    if let Some(page) = opts.get("page") {
-        if let Some((w, h)) = page.split_once(['x', 'X', '*']) {
-            if opts.contains_key("page-size") {
-                return Err("--page WxH 与 --page-size 不能同时使用".into());
+    } else if let Some(page) = opts.get("page") {
+        if page.contains(['x', 'X', '*']) {
+            if let Some((w, h)) = page.split_once(['x', 'X', '*']) {
+                template.width = w.parse().map_err(|_| format!("无效页宽: {w}"))?;
+                template.height = h.parse().map_err(|_| format!("无效页高: {h}"))?;
             }
-            template.width = w.parse().map_err(|_| format!("无效页宽: {w}"))?;
-            template.height = h.parse().map_err(|_| format!("无效页高: {h}"))?;
         } else if page.parse::<usize>().is_err() {
             return Err(format!(
-                "--page 格式应为 WxH（页面尺寸）或页码整数（仅 render）: {page}"
+                "--page-size / --page 格式应为 WxH（如 209x296）: {page}"
             ));
         }
-        // 纯整数由 render 子命令解释为页码（--page N）；其余命令忽略
+        // 纯整数由 render 子命令解释为页码（--page N / --page-index N）
     }
     let num = |key: &str, target: &mut f64| -> Result<(), String> {
         if let Some(v) = opts.get(key) {
@@ -453,6 +477,50 @@ enum CliJob {
     Template(CopyTemplate),
 }
 
+/// 校验模板至少有一个可绘制文本框且参数合法。
+fn validate_template(tpl: &CopyTemplate, path: &str) -> Result<(), String> {
+    let mut has_text = false;
+    for (i, it) in tpl.items.iter().enumerate() {
+        if it.text.trim().is_empty() {
+            continue;
+        }
+        has_text = true;
+        if !it.x.is_finite() || !it.y.is_finite() || !it.w.is_finite() || !it.h.is_finite() {
+            return Err(format!("模板 {path} 的 items[{i}] 坐标/尺寸不是有效数字"));
+        }
+        if it.w <= 0.0 || it.h <= 0.0 {
+            return Err(format!(
+                "模板 {path} 的 items[{i}] 尺寸必须为正数: {}×{} mm",
+                it.w, it.h
+            ));
+        }
+        if !it.font_size.is_finite() || it.font_size <= 0.0 {
+            return Err(format!(
+                "模板 {path} 的 items[{i}] 字号必须大于 0: {}",
+                it.font_size
+            ));
+        }
+        if !it.line_height.is_finite() || it.line_height <= 0.0 {
+            return Err(format!(
+                "模板 {path} 的 items[{i}] 行高倍率必须大于 0: {}",
+                it.line_height
+            ));
+        }
+        if !it.letter_spacing.is_finite() || it.letter_spacing < 0.0 {
+            return Err(format!(
+                "模板 {path} 的 items[{i}] 字间距不能为负数: {}",
+                it.letter_spacing
+            ));
+        }
+    }
+    if !has_text {
+        return Err(format!(
+            "模板 {path} 没有可绘制内容：items 为空或文本框缺少有效 text/尺寸"
+        ));
+    }
+    Ok(())
+}
+
 /// 按显式标志或输入文件扩展名选择排版模式。
 fn build_job(
     opts: &HashMap<String, String>,
@@ -462,30 +530,29 @@ fn build_job(
     if let Some(path) = opts.get("template") {
         let tpl = CopyTemplate::load(Path::new(path))
             .map_err(|e| format!("读取模板 {path} 失败: {e}"))?;
-        if !tpl.items.iter().any(|it| {
-            !it.text.trim().is_empty()
-                && it.w > 0.0
-                && it.h > 0.0
-                && it.x.is_finite()
-                && it.y.is_finite()
-        }) {
-            return Err(format!(
-                "模板 {path} 没有可绘制内容：items 为空或文本框缺少有效 text/尺寸"
-            ));
-        }
+        validate_template(&tpl, path)?;
         return Ok(CliJob::Template(tpl));
     }
 
-    let ext = positional
-        .first()
-        .map(|s| {
-            Path::new(s)
-                .extension()
-                .and_then(|e| e.to_str())
-                .unwrap_or("")
-                .to_ascii_lowercase()
-        })
-        .unwrap_or_default();
+    let input_path = positional.first().map(Path::new);
+    let ext = input_path
+        .and_then(|p| p.extension())
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+
+    // 直接传入 .json 文件且未带 --template：按誊写模板自动解析，绝不把 JSON 原文当文字渲染
+    if ext == "json" && input_path.is_some_and(|p| p.is_file()) {
+        let path = input_path.expect("checked is_file");
+        let tpl = CopyTemplate::load(path).map_err(|e| {
+            format!(
+                "JSON 输入 {} 按誊写模板解析失败: {e}（模板 JSON 需包含 items 数组）",
+                path.display()
+            )
+        })?;
+        validate_template(&tpl, &path.display().to_string())?;
+        return Ok(CliJob::Template(tpl));
+    }
 
     let numf = |key: &str, default: f32| -> Result<f32, String> {
         match opts.get(key) {
@@ -507,30 +574,53 @@ fn build_job(
             None => Ok(default),
         }
     };
+    let positive = |key: &str, v: f32| -> Result<f32, String> {
+        if !v.is_finite() || v <= 0.0 {
+            return Err(format!("--{key} 必须大于 0: {v}"));
+        }
+        Ok(v)
+    };
+    let nonneg = |key: &str, v: f32| -> Result<f32, String> {
+        if !v.is_finite() || v < 0.0 {
+            return Err(format!("--{key} 不能为负数: {v}"));
+        }
+        Ok(v)
+    };
+    let unit = |key: &str, v: f32| -> Result<f32, String> {
+        if !v.is_finite() || !(0.0..=1.0).contains(&v) {
+            return Err(format!("--{key} 必须在 0..=1 之间: {v}"));
+        }
+        Ok(v)
+    };
 
     // 显式模式标志优先
     if opts.contains_key("grid") {
+        let rows = numu("rows", 20)?;
+        let cols = numu("cols", 20)?;
+        if rows == 0 || cols == 0 {
+            return Err(format!("--rows / --cols 必须为正整数: {rows}×{cols}"));
+        }
         return Ok(CliJob::Layout(LayoutParams::Grid(GridParams {
             page: template,
-            rows: numu("rows", 20)?,
-            cols: numu("cols", 20)?,
-            row_gap: numf("row-gap", 2.9)?,
-            col_gap: numf("col-gap", 0.0)?,
-            font_size: numf("font-size", 100.0)?,
+            rows,
+            cols,
+            row_gap: nonneg("row-gap", numf("row-gap", 2.9)?)?,
+            col_gap: nonneg("col-gap", numf("col-gap", 0.0)?)?,
+            font_size: positive("font-size", numf("font-size", 100.0)?)?,
         })));
     }
-    if opts.contains_key("table") || matches!(ext.as_str(), "docx" | "xlsx") {
+    if opts.contains_key("table") || matches!(ext.as_str(), "docx" | "xlsx" | "xlsm") {
         return Ok(CliJob::Layout(LayoutParams::Table(TableParams {
             page: template,
-            cell_gap: numf("cell-gap", 0.0)?,
+            cell_gap: nonneg("cell-gap", numf("cell-gap", 0.0)?)?,
             draw_grid: !opts.contains_key("no-grid"),
-            background_alpha: numf("bg-alpha", 1.0)?,
-            font_size: numf("font-size", 95.0)?,
-            line_height: numf("line-height", 1.0)?,
-            align: opts
-                .get("align")
-                .map(|s| parse_align(s))
-                .unwrap_or(Align::Left),
+            background_alpha: unit("bg-alpha", numf("bg-alpha", 1.0)?)?,
+            font_size: positive("font-size", numf("font-size", 95.0)?)?,
+            line_height: positive("line-height", numf("line-height", 1.0)?)?,
+            align: match opts.get("align") {
+                Some(s) => parse_align(s)?,
+                None => Align::Left,
+            },
         })));
     }
     if opts.contains_key("image-mode")
@@ -544,33 +634,40 @@ fn build_job(
             "edge" => ImageMode::Edge(EdgeParams {
                 denoise: numu("turd", 0)?,
                 pdf_page: None,
+                // 阈值与 0.1.10 保持一致：超出 0..1 时由渲染端钳制，不因历史脚本失败
                 threshold: numf("threshold", 0.5)?,
                 thin: opts.contains_key("thin"),
                 thin_threshold: numu8("thin-thr", 127)?,
             }),
             "thinning" => ImageMode::Thinning(ThinningParams {
-                smooth: numf("smooth", 2.0)?,
-                simplify: numf("simplify", 0.015)?,
+                smooth: nonneg("smooth", numf("smooth", 2.0)?)?,
+                simplify: nonneg("simplify", numf("simplify", 0.015)?)?,
                 gray_threshold: numu8("thin", 75)?,
             }),
             "squiggle" => ImageMode::Squiggle(SquiggleParams {
-                lines_per_mm: numf("lines-per-mm", 0.5)?,
-                strength: numf("strength", 6.0)?,
-                detail: numf("detail", 1.475)?,
-                smooth: numf("smooth", 130.5)?,
+                lines_per_mm: positive("lines-per-mm", numf("lines-per-mm", 0.5)?)?,
+                strength: nonneg("strength", numf("strength", 6.0)?)?,
+                detail: positive("detail", numf("detail", 1.475)?)?,
+                smooth: nonneg("smooth", numf("smooth", 130.5)?)?,
                 brightness_min: numu8("min", 0)?,
                 brightness_max: numu8("max", 255)?,
             }),
             "lines" => ImageMode::Lines(LinesParams {
-                tool_size: numf("lines-per-mm", 0.5)?,
+                tool_size: positive("lines-per-mm", numf("lines-per-mm", 0.5)?)?,
                 scan_mode: match opts
                     .get("scan-mode")
-                    .map(|s| s.as_str())
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .as_deref()
                     .unwrap_or("horizontal")
                 {
+                    "horizontal" => ps_core::ScanMode::Horizontal,
                     "vertical" => ps_core::ScanMode::Vertical,
                     "contour" => ps_core::ScanMode::Contour,
-                    _ => ps_core::ScanMode::Horizontal,
+                    other => {
+                        return Err(format!(
+                            "未知扫描方向 `{other}`（可选 horizontal / vertical / contour）"
+                        ))
+                    }
                 },
                 gray_threshold: numu8("thin", 153)?,
             }),
@@ -580,38 +677,37 @@ fn build_job(
                 ))
             }
         };
+        let max_size = numu("max-size", 4000)?;
+        if max_size == 0 {
+            return Err("--max-size 必须为正整数（像素）".into());
+        }
         return Ok(CliJob::Layout(LayoutParams::Image(ImageParams {
             page: template,
-            max_size: numu("max-size", 4000)?,
+            max_size,
             mode,
         })));
     }
     if opts.contains_key("vector") || matches!(ext.as_str(), "svg" | "dxf") {
         return Ok(CliJob::Layout(LayoutParams::Vector(VectorParams {
             page: template,
-            simplify_tolerance: numf("simplify", 0.0)?,
+            simplify_tolerance: nonneg("simplify", numf("simplify", 0.0)?)?,
             curve_fit: opts.contains_key("curve-fit"),
         })));
     }
 
     // 文字 / 字库回退
-    let mut params = TextParams {
+    let params = TextParams {
         page: template,
-        font_size: numf("font-size", 95.0)?,
-        line_height: numf("line-height", 1.0)?,
-        letter_spacing: numf("spacing", 0.0)?,
-        align: opts
-            .get("align")
-            .map(|s| parse_align(s))
-            .unwrap_or(Align::Center),
-        first_line_indent: numf("first-indent", 0.0)?,
-        hanging_indent: numf("hang-indent", 0.0)?,
+        font_size: positive("font-size", numf("font-size", 95.0)?)?,
+        line_height: positive("line-height", numf("line-height", 1.0)?)?,
+        letter_spacing: nonneg("spacing", numf("spacing", 0.0)?)?,
+        align: match opts.get("align") {
+            Some(s) => parse_align(s)?,
+            None => Align::Center,
+        },
+        first_line_indent: nonneg("first-indent", numf("first-indent", 0.0)?)?,
+        hanging_indent: nonneg("hang-indent", numf("hang-indent", 0.0)?)?,
     };
-    if let Some(v) = opts.get("font-size") {
-        params.font_size = v
-            .parse()
-            .map_err(|_| format!("--font-size 需要数字: {v}"))?;
-    }
     let layout = if opts.contains_key("font-text") {
         LayoutParams::FontText(params)
     } else {
@@ -730,7 +826,7 @@ fn validate_drawable(job: &CliJob, input: &SourceInput) -> Result<(), String> {
 fn report_layout_diagnostics(opts: &HashMap<String, String>, artwork: &Artwork) -> i32 {
     if !artwork.missing_glyphs.is_empty() {
         eprintln!(
-            "plotsmith: 缺 {} 字：{}（已留空；可更换字库或使用 --font-text 字库回退）",
+            "plotsmith: 缺 {} 字：{}（已用占位框标出；可更换字库或使用 --font-text 字库回退）",
             artwork.missing_glyphs.len(),
             artwork.missing_summary()
         );
@@ -750,16 +846,16 @@ fn report_layout_diagnostics(opts: &HashMap<String, String>, artwork: &Artwork) 
 
 fn cmd_gcode(opts: &HashMap<String, String>, positional: &[String]) -> Result<i32, String> {
     if opts.contains_key("page-index") {
-        return Err("--page-index 仅用于 render；gcode 请用 --page-size WxH".into());
+        return Err(
+            "--page-index 仅用于 render；gcode 的页面尺寸请使用 --page-size WxH（或 --page WxH）"
+                .into(),
+        );
     }
     if opts
         .get("page")
         .is_some_and(|v| !v.contains(['x', 'X', '*']) && v.parse::<usize>().is_ok())
     {
-        return Err(
-            "--page 页码仅用于 render；gcode 的页面尺寸请用 --page-size WxH（--page WxH 兼容）"
-                .into(),
-        );
+        return Err("--page 页码仅用于 render；gcode 的页面尺寸请使用 --page-size WxH".into());
     }
     let (mut app, template) = build_app(opts)?;
     let job = build_job(opts, positional, template)?;
@@ -820,7 +916,49 @@ fn page_output_path(out: &str, page_no: usize) -> String {
     }
 }
 
+/// 解析图像尺寸参数：必须为 1..=16384 的正整数（`-100`/`abc`/`0` 给出同一清晰错误）。
+fn parse_dim(key: &str, raw: Option<&String>, default: u32) -> Result<u32, String> {
+    let Some(raw) = raw else {
+        return Ok(default);
+    };
+    let text = raw.trim();
+    let value: i64 = text
+        .parse()
+        .map_err(|_| format!("--{key} 必须为正整数（1..=16384）: {text}"))?;
+    if !(1..=16384).contains(&value) {
+        return Err(format!("--{key} 必须为正整数（1..=16384）: {text}"));
+    }
+    Ok(value as u32)
+}
+
 fn cmd_render(opts: &HashMap<String, String>, positional: &[String]) -> Result<i32, String> {
+    // 先校验输出尺寸，非法时不要排版/写文件
+    let width = parse_dim("width", opts.get("width"), 900)?;
+    let height = parse_dim("height", opts.get("height"), 1200)?;
+    // 页码语法先校验，避免浪费排版时间
+    let page_index_arg = opts.get("page-index");
+    let page_alias_arg = opts.get("page").filter(|v| !v.contains(['x', 'X', '*']));
+    if page_index_arg.is_some() && page_alias_arg.is_some() {
+        return Err("--page-index 与 --page 页码不能同时指定".into());
+    }
+    let page_sel = match page_index_arg.or(page_alias_arg) {
+        Some(v) => Some(
+            v.trim()
+                .parse::<usize>()
+                .map_err(|_| format!("--page-index 需要页码整数（从 1 开始）: {v}"))?,
+        ),
+        None => None,
+    };
+    let all_pages = opts.contains_key("all-pages");
+    if all_pages && page_sel.is_some() {
+        return Err("--page-index / --page 与 --all-pages 不能同时使用".into());
+    }
+    if let Some(p) = page_sel {
+        if p == 0 {
+            return Err("--page-index 页码从 1 开始: 0 无效".into());
+        }
+    }
+
     let (mut app, template) = build_app(opts)?;
     let job = build_job(opts, positional, template)?;
     let input = build_input(positional)?;
@@ -833,46 +971,23 @@ fn cmd_render(opts: &HashMap<String, String>, positional: &[String]) -> Result<i
             .process_template(&tpl)
             .map_err(|e| format!("模板排版失败: {e}"))?,
     };
-    let width: u32 = opts
-        .get("width")
-        .map(|s| s.parse())
-        .transpose()
-        .map_err(|_| "--width 需要整数".to_string())?
-        .unwrap_or(900);
-    let height: u32 = opts
-        .get("height")
-        .map(|s| s.parse())
-        .transpose()
-        .map_err(|_| "--height 需要整数".to_string())?
-        .unwrap_or(1200);
     let out = opts
         .get("o")
         .or_else(|| opts.get("output"))
         .cloned()
         .unwrap_or_else(|| "out.png".to_string());
     let page_count = artwork.pages.len().max(1);
-    let all_pages = opts.contains_key("all-pages");
-    // --page-index 为明确命名；--page N 保留为兼容别名（--page WxH 仍表示页面尺寸）
-    let page_sel = match opts.get("page-index").or_else(|| opts.get("page")) {
-        Some(v) if !v.contains(['x', 'X', '*']) => Some(
-            v.parse::<usize>()
-                .map_err(|_| format!("--page-index/--page 需要页码整数（从 1 开始）: {v}"))?,
-        ),
-        _ => None,
-    };
-    if all_pages && page_sel.is_some() {
-        return Err("--page-index/--page 与 --all-pages 不能同时使用".into());
-    }
-    let pages: Vec<usize> = if all_pages {
-        (0..page_count).collect()
-    } else {
-        let p = page_sel.unwrap_or(1);
-        if p == 0 || p > page_count {
+    if let Some(p) = page_sel {
+        if p > page_count {
             return Err(format!(
                 "--page-index {p} 超出范围：共 {page_count} 页（页码从 1 开始）"
             ));
         }
-        vec![p - 1]
+    }
+    let pages: Vec<usize> = if all_pages {
+        (0..page_count).collect()
+    } else {
+        vec![page_sel.unwrap_or(1) - 1]
     };
     if !all_pages && page_sel.is_none() && page_count > 1 {
         eprintln!(
@@ -909,24 +1024,59 @@ fn cmd_render(opts: &HashMap<String, String>, positional: &[String]) -> Result<i
     Ok(report_layout_diagnostics(opts, &artwork))
 }
 
+/// 读取并校验仿真脚本：拒绝空输入、二进制/非 UTF-8 文本。
+fn decode_sim_script(bytes: &[u8], label: &str) -> Result<String, String> {
+    if bytes.is_empty() {
+        return Err(format!("没有可仿真的命令：{label} 为空（0 字节）"));
+    }
+    if bytes.contains(&0) {
+        return Err(format!("{label} 不是 G-code 文本文件（包含二进制 0 字节）"));
+    }
+    let text = String::from_utf8(bytes.to_vec())
+        .map_err(|_| format!("{label} 不是 UTF-8 文本 G-code 文件"))?;
+    if text
+        .chars()
+        .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
+    {
+        return Err(format!(
+            "{label} 不是 G-code 文本文件（包含二进制控制字符）"
+        ));
+    }
+    Ok(text)
+}
+
 fn cmd_sim(opts: &HashMap<String, String>, positional: &[String]) -> Result<(), String> {
     let firmware = opts
         .get("firmware")
         .map(|s| parse_firmware(s))
         .transpose()?
         .unwrap_or(Firmware::Grbl);
-    let script = match positional.first() {
-        Some(path) if Path::new(path).is_file() => {
-            std::fs::read_to_string(path).map_err(|e| format!("读取 {path} 失败: {e}"))?
-        }
-        _ => {
-            let mut buf = String::new();
+    let quiet = opts.contains_key("quiet");
+    let script = match positional.first().map(String::as_str) {
+        None | Some("-") => {
+            let mut buf = Vec::new();
             std::io::stdin()
-                .read_to_string(&mut buf)
+                .read_to_end(&mut buf)
                 .map_err(|e| format!("读取标准输入失败: {e}"))?;
-            buf
+            decode_sim_script(&buf, "标准输入")?
+        }
+        Some(path) => {
+            let p = Path::new(path);
+            if !p.is_file() {
+                return Err(format!("仿真输入文件不存在: {path}"));
+            }
+            let bytes = std::fs::read(p).map_err(|e| format!("读取 {path} 失败: {e}"))?;
+            decode_sim_script(&bytes, path)?
         }
     };
+    let command_total = script
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with(';') && !line.starts_with('#'))
+        .count();
+    if command_total == 0 {
+        return Err("没有可仿真的命令：输入为空或仅包含注释".into());
+    }
     let rt = tokio::runtime::Runtime::new().map_err(|e| e.to_string())?;
     rt.block_on(async {
         let mut transport: Box<dyn Transport> = match firmware {
@@ -942,21 +1092,20 @@ fn cmd_sim(opts: &HashMap<String, String>, positional: &[String]) -> Result<(), 
             if line.is_empty() || line.starts_with(';') || line.starts_with('#') {
                 continue;
             }
-            println!(">>> {line}");
+            if !quiet {
+                println!(">>> {line}");
+            }
             transport
                 .write_line(line)
                 .await
                 .map_err(|e| e.to_string())?;
             commands += 1;
-            loop {
-                match tokio::time::timeout(Duration::from_millis(20), transport.read_line()).await {
-                    Ok(Ok(resp)) => {
-                        println!("<<< {resp}");
-                        responses += 1;
-                    }
-                    Ok(Err(e)) => return Err(format!("传输错误: {e}")),
-                    Err(_) => break,
+            // 内存仿真器写入后应答已同步排队：立即排空，无需逐行等待超时
+            while let Some(resp) = transport.try_read_line() {
+                if !quiet {
+                    println!("<<< {resp}");
                 }
+                responses += 1;
             }
         }
         println!("仿真完成：{firmware:?} 应答 {responses} 行 / 命令 {commands} 条");
@@ -1533,5 +1682,35 @@ mod tests {
     fn missing_output_value_is_reported() {
         let err = parse_args(&args(&["gcode", "in.txt", "-o"])).unwrap_err();
         assert!(err.contains("缺少输出路径"), "{err}");
+    }
+
+    #[test]
+    fn dim_requires_positive_integer_with_helpful_message() {
+        for raw in ["0", "-100", "abc", "16385"] {
+            let raw = raw.to_string();
+            let err = parse_dim("width", Some(&raw), 900).unwrap_err();
+            assert!(err.contains("必须为正整数"), "{err}");
+        }
+        let ok = parse_dim("height", Some(&"640".to_string()), 1200).unwrap();
+        assert_eq!(ok, 640);
+        assert_eq!(parse_dim("width", None, 900).unwrap(), 900);
+    }
+
+    #[test]
+    fn align_rejects_unknown_value() {
+        let err = parse_align("bogus").unwrap_err();
+        assert!(err.contains("left") && err.contains("disperse"), "{err}");
+        assert_eq!(parse_align("center").unwrap(), Align::Center);
+    }
+
+    #[test]
+    fn sim_script_rejects_empty_binary_and_control_chars() {
+        assert!(decode_sim_script(b"", "空文件").is_err());
+        let mut gfont = vec![0x50u8, 0x4bu8, 0x03, 0x04, 0x00];
+        assert!(decode_sim_script(&gfont, "x.gfont").is_err());
+        gfont.clear();
+        assert!(decode_sim_script(b"G0 X0Y0\nM3S100\n", "a.gcode").is_ok());
+        assert!(decode_sim_script(&[0xff, 0xfe, 0x00], "bad.gcode").is_err());
+        assert!(decode_sim_script(b"G0\x07X0\n", "ctrl.gcode").is_err());
     }
 }

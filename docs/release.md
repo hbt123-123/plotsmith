@@ -26,7 +26,7 @@ CI 定义见 [`.github/workflows/release.yml`](../.github/workflows/release.yml)
 
 | 平台 | 产物 | 内容 |
 | --- | --- | --- |
-| Windows x64 | `plotsmith-windows-x64.zip` | `plotsmith.exe`、`plotsmith-gui.exe`、`README.md`、`LICENSE`、`docs/` |
+| Windows x64 | `plotsmith-windows-x64.zip` | `plotsmith.exe`、`plotsmith-gui.exe`、Mesa 软件渲染 DLL（`opengl32.dll`/`libgallium_wgl.dll`/`dxil.dll`，无 GPU 自动启用）、`MESA-LICENSE.txt`、`README.md`、`LICENSE`、`docs/` |
 
 不包含 `gcodeFonts` 字库目录与用户设置；字库需自行获取并在首次启动时指定。
 
@@ -74,6 +74,8 @@ CI 定义见 [`.github/workflows/release.yml`](../.github/workflows/release.yml)
 cargo build --release --all-features -p ps-cli -p ps-gui
 New-Item -ItemType Directory -Force dist | Out-Null
 Copy-Item target/release/plotsmith.exe, target/release/plotsmith-gui.exe dist/
+Copy-Item runtime/mesa/*.dll dist/
+Copy-Item runtime/mesa/README.txt dist/MESA-LICENSE.txt
 Copy-Item README.md, LICENSE dist/
 Copy-Item docs/*.md dist/docs/
 Compress-Archive -Path dist/* -DestinationPath plotsmith-windows-x64.zip

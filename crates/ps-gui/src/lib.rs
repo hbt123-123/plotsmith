@@ -232,9 +232,56 @@ fn is_io_failure(message: &str) -> bool {
     message.contains("传输错误")
 }
 
+/// 构造 wgpu 配置：优先硬件适配器；无 GPU 时允许选择软件渲染适配器（Windows WARP / llvmpipe）。
+fn wgpu_configuration() -> eframe::egui_wgpu::WgpuConfiguration {
+    use eframe::egui_wgpu::{WgpuConfiguration, WgpuSetup};
+    use eframe::wgpu;
+    let mut cfg = WgpuConfiguration::default();
+    if let WgpuSetup::CreateNew(mut create) = cfg.wgpu_setup.clone() {
+        create.instance_descriptor.backends = wgpu::Backends::PRIMARY | wgpu::Backends::GL;
+        create.native_adapter_selector = Some(std::sync::Arc::new(|adapters, surface| {
+            let compatible = |a: &wgpu::Adapter| surface.is_none_or(|s| a.is_surface_supported(s));
+            let mut hardware = None;
+            let mut software = None;
+            for adapter in adapters {
+                if !compatible(adapter) {
+                    continue;
+                }
+                let info = adapter.get_info();
+                if info.device_type == wgpu::DeviceType::Cpu {
+                    if software.is_none() {
+                        software = Some(adapter.clone());
+                    }
+                } else {
+                    hardware = Some(adapter.clone());
+                    break;
+                }
+            }
+            hardware.or(software).ok_or_else(|| {
+                if adapters.is_empty() {
+                    "未发现可用的图形适配器（包括 WARP/llvmpipe 软件适配器）".to_string()
+                } else {
+                    let list = adapters
+                        .iter()
+                        .map(|a| {
+                            let i = a.get_info();
+                            format!("{} ({:?}/{:?})", i.name, i.device_type, i.backend)
+                        })
+                        .collect::<Vec<_>>()
+                        .join("；");
+                    format!("没有与窗口兼容的图形适配器：{list}")
+                }
+            })
+        }));
+        cfg.wgpu_setup = WgpuSetup::CreateNew(create);
+    }
+    cfg
+}
+
 fn native_options(renderer: eframe::Renderer) -> eframe::NativeOptions {
     eframe::NativeOptions {
         renderer,
+        wgpu_options: wgpu_configuration(),
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1280.0, 800.0])
             .with_min_inner_size([1024.0, 640.0])
@@ -245,39 +292,67 @@ fn native_options(renderer: eframe::Renderer) -> eframe::NativeOptions {
     }
 }
 
-/// 启动桌面应用：优先 OpenGL（glow），失败时自动尝试 wgpu（Direct3D）备用后端。
-pub fn run() -> Result<(), Box<dyn std::error::Error>> {
-    let glow = eframe::run_native(
+/// 若程序目录自带 Mesa 软件渲染 DLL，自动启用 llvmpipe（无需手工设置环境变量）。
+fn prepare_software_gl() {
+    #[cfg(target_os = "windows")]
+    {
+        if std::env::var_os("GALLIUM_DRIVER").is_some() {
+            return;
+        }
+        let Some(dir) = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(Path::to_path_buf))
+        else {
+            return;
+        };
+        if dir.join("opengl32.dll").is_file() && dir.join("libgallium_wgl.dll").is_file() {
+            std::env::set_var("GALLIUM_DRIVER", "llvmpipe");
+            std::env::set_var("LIBGL_ALWAYS_SOFTWARE", "1");
+        }
+    }
+}
+
+fn launch(renderer: eframe::Renderer) -> Result<(), eframe::Error> {
+    eframe::run_native(
         "PlotSmith",
-        native_options(eframe::Renderer::Glow),
+        native_options(renderer),
         Box::new(|cc| Ok(Box::new(PlotSmithApp::new(cc)))),
-    );
-    match glow {
-        Ok(()) => Ok(()),
-        Err(glow_err) => {
-            let glow_msg = glow_err.to_string();
-            let lower = glow_msg.to_ascii_lowercase();
-            let gl_related = lower.contains("opengl")
-                || lower.contains("glow")
-                || lower.contains("glutin")
-                || lower.contains("glx")
-                || lower.contains("wgl");
-            if gl_related {
-                match eframe::run_native(
-                    "PlotSmith",
-                    native_options(eframe::Renderer::Wgpu),
-                    Box::new(|cc| Ok(Box::new(PlotSmithApp::new(cc)))),
-                ) {
-                    Ok(()) => return Ok(()),
-                    Err(wgpu_err) => {
-                        return Err(Box::new(std::io::Error::other(format!(
-                            "图形渲染初始化失败：当前环境不支持 OpenGL 2.0，wgpu/Direct3D 备用后端也不可用。\n原始错误：{glow_msg}；{wgpu_err}\n\n可尝试：\n1) 更新显卡驱动；\n2) 远程桌面 / 虚拟机安装 Mesa3D llvmpipe 软件渲染（将 opengl32.dll、libgallium_wgl.dll、dxil.dll 放到程序目录并设置环境变量 GALLIUM_DRIVER=llvmpipe）；\n3) 改用命令行 plotsmith 完成排版、预览与导出（无需图形界面）。"
-                        ))));
-                    }
+    )
+}
+
+/// 启动桌面应用：优先 OpenGL（glow），失败时自动尝试 wgpu（硬件或 WARP/软件适配器）。
+///
+/// 可用环境变量 `PLOTSMITH_RENDERER=glow|wgpu` 强制指定渲染后端。
+pub fn run() -> Result<(), Box<dyn std::error::Error>> {
+    prepare_software_gl();
+    let forced = std::env::var("PLOTSMITH_RENDERER")
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let mut glow_msg: Option<String> = None;
+    if forced != "wgpu" {
+        match launch(eframe::Renderer::Glow) {
+            Ok(()) => return Ok(()),
+            Err(err) => {
+                let msg = err.to_string();
+                if forced == "glow" {
+                    return Err(Box::new(std::io::Error::other(format!(
+                        "图形界面启动失败（OpenGL）：{msg}"
+                    ))));
                 }
+                glow_msg = Some(msg);
             }
+        }
+    }
+    match launch(eframe::Renderer::Wgpu) {
+        Ok(()) => Ok(()),
+        Err(wgpu_err) => {
+            let mut detail = String::new();
+            if let Some(glow) = glow_msg {
+                detail.push_str(&format!("OpenGL：{glow}\n"));
+            }
+            detail.push_str(&format!("wgpu：{wgpu_err}"));
             Err(Box::new(std::io::Error::other(format!(
-                "图形界面启动失败：{glow_msg}"
+                "图形渲染初始化失败：OpenGL 2.0+ 与 wgpu（含 Direct3D/WARP 软件渲染）均不可用。\n{detail}\n\n可尝试：\n1) 更新显卡驱动；\n2) 将 Mesa3D llvmpipe 的 opengl32.dll、libgallium_wgl.dll、dxil.dll 放到程序目录（启动时自动启用 llvmpipe，无需手工设置环境变量）；\n3) 改用命令行 plotsmith 完成排版、预览与导出（无需图形界面）。"
             ))))
         }
     }
@@ -503,6 +578,14 @@ impl PlotSmithApp {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
         apply_theme(&cc.egui_ctx);
         install_cjk_font(&cc.egui_ctx);
+        // 可选界面缩放（远程桌面/小屏调试用）：PLOTSMITH_UI_ZOOM=0.8 等
+        if let Ok(raw) = std::env::var("PLOTSMITH_UI_ZOOM") {
+            if let Ok(zoom) = raw.trim().parse::<f32>() {
+                if (0.25..=3.0).contains(&zoom) {
+                    cc.egui_ctx.set_zoom_factor(zoom);
+                }
+            }
+        }
 
         let mut defaults = Defaults::builtin();
         for candidate in [
@@ -919,32 +1002,44 @@ impl PlotSmithApp {
         let mut pick = false;
         let mut later = false;
         let scanning = self.font_scan_rx.is_some();
-        egui::Window::new("字库目录引导")
-            .collapsible(false)
-            .resizable(false)
-            .default_width(460.0)
-            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-            .order(egui::Order::Foreground)
+        egui::Modal::new(egui::Id::new("font_guide_modal"))
+            .backdrop_color(egui::Color32::from_black_alpha(120))
             .show(ctx, |ui| {
+                ui.set_width(460.0);
+                ui.label(
+                    egui::RichText::new("字库目录引导")
+                        .strong()
+                        .size(16.0),
+                );
+                ui.add_space(4.0);
                 ui.label(
                     egui::RichText::new("未找到可用字库（gcodeFonts）")
                         .strong()
                         .color(WARN),
                 );
                 ui.add_space(4.0);
-                ui.label(
-                    "文字 / 字库 / 格子 / 表格排版需要 .gfont 字库文件。字库不随本软件分发，请从合法授权来源获取。",
+                ui.add(
+                    egui::Label::new(
+                        "文字 / 字库 / 格子 / 表格排版需要 .gfont 字库文件。字库不随本软件分发，请从合法授权来源获取。",
+                    )
+                    .wrap(),
                 );
-                ui.label(
-                    "选择包含 .gfont 文件的 gcodeFonts 目录后，软件会立即加载字库并记住该路径，下次启动自动使用。",
+                ui.add(
+                    egui::Label::new(
+                        "选择包含 .gfont 文件的 gcodeFonts 目录后，软件会立即加载字库并记住该路径，下次启动自动使用。",
+                    )
+                    .wrap(),
                 );
                 ui.add_space(4.0);
-                ui.label(
-                    egui::RichText::new(
-                        "查找顺序：环境变量 PLOTSMITH_FONT_DIR → 已记住的路径 → 程序目录 / 工作目录下的 gcodeFonts",
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(
+                            "查找顺序：环境变量 PLOTSMITH_FONT_DIR → 已记住的路径 → 程序目录 / 工作目录下的 gcodeFonts",
+                        )
+                        .small()
+                        .weak(),
                     )
-                    .small()
-                    .weak(),
+                    .wrap(),
                 );
                 if scanning {
                     ui.add_space(4.0);
@@ -1411,17 +1506,20 @@ impl PlotSmithApp {
         };
         let mut overwrite = false;
         let mut cancel = false;
-        egui::Window::new("覆盖已有文件？")
-            .collapsible(false)
-            .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-            .order(egui::Order::Foreground)
+        egui::Modal::new(egui::Id::new("export_confirm_modal"))
+            .backdrop_color(egui::Color32::from_black_alpha(120))
             .show(ctx, |ui| {
+                ui.set_width(420.0);
+                ui.label(egui::RichText::new("覆盖已有文件？").strong().size(16.0));
+                ui.add_space(4.0);
                 ui.label("目标文件已存在，继续导出将覆盖原文件：");
-                ui.label(
-                    egui::RichText::new(path.display().to_string())
-                        .monospace()
-                        .small(),
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(path.display().to_string())
+                            .monospace()
+                            .small(),
+                    )
+                    .wrap(),
                 );
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
@@ -1446,7 +1544,7 @@ impl PlotSmithApp {
     }
 
     fn handle_drops(&mut self, ctx: &egui::Context) {
-        if !self.tab.needs_file() {
+        if !self.tab.needs_file() || self.modal_active() {
             return;
         }
         let dropped = ctx.input(|i| i.raw.dropped_files.clone());
@@ -1454,14 +1552,23 @@ impl PlotSmithApp {
         // 拖入文件后回到「排版」页，便于查看已加载文件与参数
         self.page = Page::Compose;
         if let Some(bytes) = &file.bytes {
-            self.tabs.file_data = Some(bytes.to_vec());
-            self.tabs.file_name = Some(file.name.clone());
-            self.refresh_asset_fp();
-            self.refresh_preview();
+            match self
+                .tabs
+                .load_bytes_for(self.tab, &file.name, bytes.to_vec())
+            {
+                Ok(()) => {
+                    self.refresh_asset_fp();
+                    self.refresh_preview();
+                }
+                Err(e) => self.status = e.to_string(),
+            }
         } else if let Some(path) = &file.path {
-            if self.tabs.load_file(&path.to_string_lossy()).is_ok() {
-                self.refresh_asset_fp();
-                self.refresh_preview();
+            match self.tabs.load_file_for(self.tab, &path.to_string_lossy()) {
+                Ok(()) => {
+                    self.refresh_asset_fp();
+                    self.refresh_preview();
+                }
+                Err(e) => self.status = e.to_string(),
             }
         }
     }
@@ -1499,10 +1606,13 @@ impl PlotSmithApp {
                 }
             })
             .or_else(|| self.app.font_name.clone());
+        let mut tabs = self.tabs.clone();
+        // 文件加载错误仅是界面提示，不进项目快照 / dirty 判定
+        tabs.file_error = None;
         Project {
             version: PROJECT_VERSION,
             tab: self.tab,
-            tabs: self.tabs.clone(),
+            tabs,
             selected_font,
             font_fallback: self.font_fallback,
             firmware: self.firmware,
@@ -1532,6 +1642,15 @@ impl PlotSmithApp {
         self.tab = project.tab;
         self.page = Page::Compose;
         self.tabs = project.tabs;
+        if self.tab.needs_file() {
+            let stale = match self.tabs.file_name.as_deref() {
+                Some(name) => !self.tab.accepts_file_name(name),
+                None => self.tabs.file_data.is_some(),
+            };
+            if stale {
+                self.tabs.clear_file();
+            }
+        }
         self.font_fallback = project.font_fallback;
         self.app.font_fallback = self.font_fallback;
         self.firmware = project.firmware;
@@ -1950,9 +2069,18 @@ impl PlotSmithApp {
         }
     }
 
+    /// 是否有模态对话框打开（打开时屏蔽背后快捷键与拖放）。
+    fn modal_active(&self) -> bool {
+        self.recovery.is_some()
+            || self.confirm_action.is_some()
+            || self.pending_export.is_some()
+            || self.font_guide_open
+            || self.confirm_send
+    }
+
     /// 键盘快捷键（Ctrl+N/O/S、Ctrl+Shift+S）。
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
-        if self.recovery.is_some() || self.confirm_action.is_some() {
+        if self.modal_active() {
             return;
         }
         let cmd = egui::Modifiers::COMMAND;
@@ -2001,22 +2129,25 @@ impl PlotSmithApp {
         }
         let mut restore = false;
         let mut discard = false;
-        egui::Window::new("恢复未保存的工作")
-            .collapsible(false)
-            .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-            .order(egui::Order::Foreground)
+        egui::Modal::new(egui::Id::new("recovery_modal"))
+            .backdrop_color(egui::Color32::from_black_alpha(120))
             .show(ctx, |ui| {
+                ui.set_width(420.0);
+                ui.label(egui::RichText::new("恢复未保存的工作").strong().size(16.0));
+                ui.add_space(4.0);
                 ui.label("检测到上次退出前未保存的工作（自动保存）。是否恢复？");
                 if let Some(p) = &self.recovery {
-                    ui.label(
-                        egui::RichText::new(format!(
-                            "当前标签页：{} · 文字：{}",
-                            p.tab.label(),
-                            p.tabs.text.chars().take(16).collect::<String>()
-                        ))
-                        .small()
-                        .weak(),
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(format!(
+                                "当前标签页：{} · 文字：{}",
+                                p.tab.label(),
+                                p.tabs.text.chars().take(16).collect::<String>()
+                            ))
+                            .small()
+                            .weak(),
+                        )
+                        .wrap(),
                     );
                 }
                 ui.add_space(8.0);
@@ -2055,16 +2186,19 @@ impl PlotSmithApp {
             return;
         };
         let mut choice: u8 = 0; // 0 未选 / 1 保存 / 2 不保存 / 3 取消
-        egui::Window::new("未保存的修改")
-            .collapsible(false)
-            .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-            .order(egui::Order::Foreground)
+        egui::Modal::new(egui::Id::new("confirm_action_modal"))
+            .backdrop_color(egui::Color32::from_black_alpha(120))
             .show(ctx, |ui| {
-                ui.label(format!(
-                    "当前项目有未保存的修改，是否保存后再{}？",
-                    action.description()
-                ));
+                ui.set_width(400.0);
+                ui.label(egui::RichText::new("未保存的修改").strong().size(16.0));
+                ui.add_space(4.0);
+                ui.add(
+                    egui::Label::new(format!(
+                        "当前项目有未保存的修改，是否保存后再{}？",
+                        action.description()
+                    ))
+                    .wrap(),
+                );
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
                     if ui.button("保存").clicked() {
@@ -2642,17 +2776,20 @@ impl eframe::App for PlotSmithApp {
         if self.confirm_send {
             let mut confirm = false;
             let mut cancel = false;
-            egui::Window::new("预检警告")
-                .collapsible(false)
-                .resizable(false)
-                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-                .order(egui::Order::Foreground)
+            egui::Modal::new(egui::Id::new("confirm_send_modal"))
+                .backdrop_color(egui::Color32::from_black_alpha(120))
                 .show(ctx, |ui| {
-                    ui.label("作业预检存在以下告警（不会阻止下发），仍然要下发吗？");
+                    ui.set_width(440.0);
+                    ui.label(egui::RichText::new("预检警告").strong().size(16.0));
+                    ui.add_space(4.0);
+                    ui.add(
+                        egui::Label::new("作业预检存在以下告警（不会阻止下发），仍然要下发吗？")
+                            .wrap(),
+                    );
                     ui.add_space(4.0);
                     if let Some(v) = &self.validation {
                         for issue in v.warnings() {
-                            ui.label(format!("⚠ {}", issue.message));
+                            ui.add(egui::Label::new(format!("⚠ {}", issue.message)).wrap());
                         }
                     }
                     ui.add_space(8.0);

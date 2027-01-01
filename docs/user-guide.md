@@ -28,6 +28,8 @@
 | 数据目录 | Windows `%APPDATA%\plotsmith`；Linux/macOS `~/.local/share/plotsmith` | 存放 `autosave.psm`、`recent.json`、`font_dir.json` |
 | `PLOTSMITH_DATA_DIR` | 未设置 | 覆盖数据目录 |
 | `PLOTSMITH_FONT_DIR` | 未设置 | 指定 `gcodeFonts` 字库目录（优先于自动探测与记忆路径） |
+| `PLOTSMITH_RENDERER` | 未设置 | 强制 GUI 渲染后端：`glow`（OpenGL）或 `wgpu` |
+| `PLOTSMITH_UI_ZOOM` | 未设置 | 界面缩放系数（0.25~3.0），小屏/远程桌面可调小以显示更多内容 |
 | `runtime/default.properties` | 可选 | 放在程序工作目录/上级目录时作为默认参数（速度、抬落笔延时、固件等） |
 
 ### 1.3 启动
@@ -40,10 +42,12 @@ cargo build --release --workspace --all-features
 
 从发布页下载的便携包解压后直接运行 `plotsmith-gui.exe` / `plotsmith-gui` 即可，无需安装。
 
-**系统要求**：桌面端优先使用 OpenGL 2.0+ 渲染，失败时自动尝试 wgpu（Direct3D）备用后端；窗口启动时默认最大化，
-会按显示器工作区自动收缩。远程桌面 / 虚拟机仅有 OpenGL 1.1 时，可安装 Mesa3D llvmpipe 软件渲染
-（把 `opengl32.dll`、`libgallium_wgl.dll`、`dxil.dll` 放到程序目录并设置环境变量 `GALLIUM_DRIVER=llvmpipe`），
-或改用命令行 `plotsmith` 完成排版、预览、导出与仿真。
+**系统要求**：桌面端优先使用 OpenGL 2.0+ 渲染，失败时自动尝试 wgpu（硬件或 Direct3D/WARP 软件适配器）。
+Windows 便携包随包附带 Mesa3D llvmpipe 软件渲染 DLL（`opengl32.dll`、`libgallium_wgl.dll`、`dxil.dll`，放在程序目录）；
+程序启动时检测到这些文件会自动设置 `GALLIUM_DRIVER=llvmpipe` / `LIBGL_ALWAYS_SOFTWARE=1`，无需手工配置即可在有
+OpenGL 2.0 或仅有 OpenGL 1.1 的远程桌面 / 云桌面 / 无 GPU 虚拟机上进入界面。也可用环境变量
+`PLOTSMITH_RENDERER=glow|wgpu` 强制渲染后端。窗口启动时默认最大化，会按显示器工作区自动收缩。
+若图形环境仍无法启动，可改用命令行 `plotsmith` 完成排版、预览、导出与仿真。
 
 ## 2. 界面速览
 
@@ -79,7 +83,7 @@ cargo build --release --workspace --all-features
 | 字库 | 文本 + 指定字库 | 强制使用指定字库排版，不依赖默认字库 |
 | 誊写模板 | 多文本框 + 缩进 | 按模板 JSON 中的文本框逐块排版 |
 | 格子 | 文本 | 按行列格子每格一字排版（适合稿纸/练字） |
-| 表格 | DOCX / XLSX / TSV | 仅抽取红字（`FF0000` / 纯红）内容排成表格，支持合并单元格、单元格内边距与 DOCX 正文红字段落（排在表格前） |
+| 表格 | DOCX / XLSX / XLSM / TXT / MD / CSV / TSV | 仅抽取红字（`FF0000` / 纯红）内容排成表格；支持合并单元格、单元格内边距、DOCX 正文红字段落（排在表格前）；Markdown 管道表格（`| a | b |` + `| --- | --- |`）与 CSV/TSV 自动按列解析；图片/矢量等非表格格式会给出中文错误 |
 | 波浪图 / 单线字 / 边缘图 / 实心图 | 图像文件 | 图像四种矢量化模式（波浪线、骨架单线、边缘轮廓、扫描线填充），可调尺寸/简化参数 |
 | SVG 矢量 | `.svg` | 矢量路径导入（曲线展平、96 dpi→mm），自动等比适配页面 |
 | CAD 图纸 | `.dxf` | ASCII DXF（LINE / LWPOLYLINE / POLYLINE / CIRCLE / ARC / ELLIPSE / SPLINE / INSERT，单位 mm） |
@@ -109,7 +113,8 @@ cargo build --release --workspace --all-features
 }
 ```
 
-- `items[]` 必填且需有 `text`；`x/y/w/h` 单位为 mm。
+- `items[]` 必填且需有 `text`；`x/y/w/h` 单位为 mm；`textSize`、`lineHeight` 须 > 0，`charSpace` 不能为负。
+- `plotsmith render tpl.json` / `gcode tpl.json` 未带 `--template` 时，若输入是 `.json` 文件会自动按誊写模板解析（不再把 JSON 原文当文字渲染）；解析失败会明确报错并以退出码 `2` 结束。
 - `indent.speType`：`0` 无缩进、`1` 首行缩进、`2` 悬挂缩进；`speValue`/`leftValue`/`rightValue` 单位为 mm。
 - `font`：`null` 或缺省表示**继承全局字库**（项目保存的 `selected_font` / GUI 字库下拉）；也可填写字库显示名或文件名。
   GUI「誊写模板」的每个文本框都有字体下拉，可选“继承全局（xxx）”或单独指定；文本框左右默认保留 0.5mm 安全内边距，避免 x=0 时贴页边被裁切。
@@ -118,13 +123,14 @@ cargo build --release --workspace --all-features
 
 - 图像 / 矢量 / 文档内容类型：在「输入与参数」卡片中填写路径后点击「加载」，或**直接把文件拖进窗口**；加载后自动刷新预览并回到排版页。
 - 文本类内容类型：直接在「输入与参数」卡片的多行文本框中输入或粘贴。
+- 切换内容类型时，不适用于新类型的已加载文件会被清除（路径与「已加载」提示同时清空，并提示重新选择），避免出现「已加载」与「格式不支持」并存。
 - 调整参数与「页面设置」后点击 **「应用并预览」**（或预览页「刷新预览」）重新生成；右侧缩略预览会同步更新。
 
 「页面设置」卡片可切换 A4/A5/16开/32开或直接输入页面宽高与四边边距（单位 mm）。
 
-**字间距与安全边距**：字间距为非负数时，排版引擎至少保留约 13% 字高的安全边距（95% 字号下约 1.2mm），因此默认字间距 `0` 也能得到清晰不粘连的字形；显式设置更大的字间距时按设置值生效。
+**字间距与安全边距**：实际字距 = `max(设定值, 最小安全字距)`。最小安全字距约为字高的 13%：默认页面（209×296、默认边距）、95% 字号下约为 **1.26mm**，因此设定 `0`~`1.26mm` 均按约 1.26mm 生效，需要更大间距请设置 `> 1.26mm`（按设定值生效）。命令行 `--help` 与 GUI 字间距滑块下方均有该提示；字间距不能为负（CLI 负值直接报错，GUI 滑块下限为 0）。
 
-**缺字处理**：排版阶段会收集缺失字形并在缩略预览下方以红色提示「缺字 N 个：…」；文字类排版可勾选「字库回退」自动从其他已加载字库逐字补全。命令行在 stderr 打印缺字清单并以退出码 `3` 结束（`--allow-missing` 仅告警）；回退使用的字符也会列出。全角标点始终按相同码位查找，不会用拉丁标点替代。
+**缺字处理**：排版阶段会收集缺失字形，在预览/PNG 中对应字位绘制**闭合占位框**（不再只是留空），并在缩略预览下方以红色提示「缺字 N 个：…」；文字类排版可勾选「字库回退」自动从其他已加载字库逐字补全。命令行在 stderr 打印缺字清单并以退出码 `3` 结束（`--allow-missing` 仅告警）；回退使用的字符也会列出。全角标点始终按相同码位查找，不会用拉丁标点替代。
 
 ## 5. 作业预检
 
@@ -193,7 +199,7 @@ cargo build --release --workspace --all-features
 - **新建 / 打开… / 保存 / 另存为… / 最近打开**：顶栏按钮或快捷键（打开/新建项目后回到排版页）；文件对话框为系统原生对话框。最近打开最多 10 条，失效路径自动剔除。
 - 标题栏与顶栏项目名后的 `*` 表示有未保存修改。有修改时执行新建、打开或关闭窗口，会弹出「保存 / 不保存 / 取消」三选一。
 - **自动保存**：有未保存修改时，停止操作 ≥5 秒（静默）或距上次写入 ≥60 秒时写入 `<数据目录>/autosave.psm`；正常退出会清除自动保存。
-- **崩溃恢复**：异常退出后再次启动会弹出「恢复未保存的工作」，可选择「恢复」（恢复后项目尚未命名，请自行保存）或「丢弃」。
+- **崩溃恢复**：异常退出后再次启动会弹出「恢复未保存的工作」，可选择「恢复」（恢复后项目尚未命名，请自行保存）或「丢弃」。恢复/未保存/覆盖/预检等确认框均为**真模态**：打开时会用半透明遮罩阻挡背后控件与快捷键（Ctrl+N/O/S、拖放等），避免键盘操作叠出第二个弹窗。
 
 ## 10. 快捷键
 
@@ -211,12 +217,14 @@ cargo build --release --workspace --all-features
 ## 11. 命令行（plotsmith）速查
 
 ```bash
-plotsmith fonts  <dir>                                   # 列出并加载字库（空目录/无 .gfont 返回非零）
+plotsmith fonts  <dir>                                   # 列出并加载字库（空目录/无 .gfont / 不存在返回非零）
 plotsmith gcode  "文字" --font 宋 --font-dir gcodeFonts -o out.gcode
 plotsmith render "文字" --font 宋 -o preview.png
-plotsmith render long.txt -o out.png --page-index 2       # 只导出第 2 页（--page 2 兼容）
+plotsmith render long.txt -o out.png --page-index 2      # 只导出第 2 页（--page 2 为兼容别名）
 plotsmith render long.txt -o out.png --all-pages         # 逐页导出 out_p1.png/out_p2.png…
-plotsmith sim    out.gcode                               # 协议仿真器验证
+plotsmith render tpl.json -o tpl.png                     # .json 输入自动按誊写模板解析（或 --template）
+plotsmith render table.md --table -o table.png           # Markdown 管道表格按列解析
+plotsmith sim    out.gcode --firmware grbl --quiet       # 协议仿真器验证（--quiet 只输出摘要）
 plotsmith send   out.gcode --port /dev/ttyUSB0 --baud 115200 --firmware grbl  # 真实串口下发（ps-cli 启用 serial）
 plotsmith update [--check]                               # 检查 / 安装新版本
 plotsmith selfcheck --font-dir gcodeFonts                # 20 项功能自检
@@ -224,9 +232,13 @@ plotsmith selfcheck --font-dir gcodeFonts                # 20 项功能自检
 
 - 未指定 `--font-dir` 时依次探测 `PLOTSMITH_FONT_DIR`、`gcodeFonts`、`runtime/gcodeFonts` 等位置。
 - 页面尺寸用 `--page-size WxH`（`--page WxH` 为兼容别名）；页码用 `--page-index N`（`--page N` 为兼容别名，仅 `render` 支持）。
-- 参数校验：未知参数、负边距、空文本/空模板、无字库等均给出中文错误并以退出码 `2` 失败；`fonts` 指向空目录同样返回非零。
-- 缺字：stderr 输出缺字清单并以退出码 `3` 结束（加 `--allow-missing` 可仅告警继续）；`--font-text` 回退时优先使用 `--font` 指定的主字库，全角标点只按相同码位回退。
+- 参数校验：未知参数、负边距、空文本/空模板、无字库、空字库目录、空表格、坏 JSON 等均给出中文错误并以退出码 `2` 失败；`fonts` 指向空目录同样返回非零；`--width`/`--height` 必须为 `1..=16384` 的正整数（`0`、`-100` 均报错，提示“必须为正整数”）；`--line-height`/`--font-size` 必须 > 0；`--spacing`/`--first-indent`/`--hang-indent`/`--simplify` 不能为负；`--align` 非法枚举会列出合法值报错；`--defaults` 显式指定时必须存在且可解析。
+- 字间距：实际字距 = `max(设定值, 最小安全字距约 1.26mm)`（默认页/95% 字号），`--spacing` 0~1.26mm 等效，需要更大间距请设 >1.26mm；负值报错。
+- 缺字：stderr 输出缺字清单并以退出码 `3` 结束（加 `--allow-missing` 可仅告警继续），预览/PNG 中缺字位置绘制占位框；`--font-text` 回退时优先使用 `--font` 指定的主字库，全角标点只按相同码位回退。
+- 表格模式接受 `docx/xlsx/xlsm/txt/md/csv/tsv`；Markdown 管道表格自动去掉 `|---|---|` 分隔行并按列解析；`txt` 支持空白分列；其它格式（如 png/svg）会报“.xxx 不能用于表格模式”。
+- 仿真器 `sim`：逐行回放 G-code，`--quiet` 仅打印摘要；内存仿真无逐行节流（6 万行作业约 0.5 秒完成）；文件不存在、空文件、二进制/非 UTF-8 文本或仅注释会明确报错并以退出码 `2` 结束。
 - 默认图像参数：波浪图每毫米 0.5 行、实心图每毫米 0.5 行（可用 `--lines-per-mm` 调整）。
+- 模板 JSON 直接作为输入：未带 `--template` 但输入为 `.json` 文件时自动按模板解析；坏 JSON/空模板/无可用文本框报错退出码 `2`。
 
 ## 12. 自动更新
 

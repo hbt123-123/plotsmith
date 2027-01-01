@@ -18,6 +18,13 @@ pub trait Transport: Send + std::any::Any {
 
     /// 写入裸字节（Grbl 软复位 0x18、状态查询 `?` 等）。
     async fn write_bytes(&mut self, bytes: &[u8]) -> io::Result<()>;
+
+    /// 立即取出已排队的应答行（内存仿真传输支持；默认无）。
+    ///
+    /// 用于命令行仿真器逐行高速回放：写入后同步排空的应答无需再等待超时。
+    fn try_read_line(&mut self) -> Option<String> {
+        None
+    }
 }
 
 #[cfg(feature = "serial")]

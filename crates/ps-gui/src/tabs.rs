@@ -23,6 +23,24 @@ fn align_ui(ui: &mut egui::Ui, align: &mut Align) {
     });
 }
 
+/// 字间距滑块与说明：明确 0~最小安全字距区间按安全字距生效，避免误判为无效。
+pub(crate) const SPACING_HINT: &str = "实际字距 = max(设定值, 最小安全字距)。默认页/95% 字号下最小安全字距约 1.26mm（约为字高的 13%）：设定 0~1.26mm 均按安全字距生效，需要更大字距请设 >1.26mm；负值不允许。";
+
+fn spacing_ui(ui: &mut egui::Ui, value: &mut f32) {
+    ui.add(egui::Slider::new(value, 0.0..=8.0).text("字间距 mm"))
+        .on_hover_text(SPACING_HINT);
+    ui.add(
+        egui::Label::new(
+            egui::RichText::new(
+                "提示：默认页/95% 字号约 1.26mm 以下按最小安全字距生效；需更大字距请设 >1.26mm（负值不允许）",
+            )
+            .small()
+            .color(crate::MUTED),
+        )
+        .wrap(),
+    );
+}
+
 fn text_input(ui: &mut egui::Ui, text: &mut String) {
     ui.add(
         egui::TextEdit::multiline(text)
@@ -48,7 +66,7 @@ pub fn params_ui(
             text_input(ui, &mut s.text);
             ui.add(egui::Slider::new(&mut s.font_size, 10.0..=150.0).text("字号 %"));
             ui.add(egui::Slider::new(&mut s.line_height, 0.2..=4.0).text("行高倍率"));
-            ui.add(egui::Slider::new(&mut s.spacing, -1.0..=8.0).text("字间距 mm"));
+            spacing_ui(ui, &mut s.spacing);
             align_ui(ui, &mut s.align);
             ui.add(egui::Slider::new(&mut s.first_indent, 0.0..=40.0).text("首行缩进 mm"));
             ui.add(egui::Slider::new(&mut s.hang_indent, 0.0..=40.0).text("悬挂缩进 mm"));
@@ -74,13 +92,21 @@ pub fn params_ui(
             ui.add(egui::Slider::new(&mut s.grid_font_size, 20.0..=150.0).text("字号 %"));
         }
         Tab::Table => {
-            file_loaded |= file_ui(s, ui, "表格文档（docx / xlsx / tsv）");
-            ui.label(
-                egui::RichText::new(
-                    "仅抽取红字表格/红字段落（DOCX 精确 FF0000、XLSX 纯红），合并单元格自动识别。",
+            file_loaded |= file_ui(
+                Tab::Table,
+                s,
+                ui,
+                "表格文档（docx / xlsx / xlsm / tsv / csv / md）",
+            );
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(
+                        "仅抽取红字表格/红字段落（DOCX 精确 FF0000、XLSX 纯红）；Markdown 管道表格/CSV/TSV 按列解析，合并单元格自动识别。",
+                    )
+                    .small()
+                    .weak(),
                 )
-                .small()
-                .weak(),
+                .wrap(),
             );
             ui.checkbox(&mut s.table_draw_grid, "绘制表格线");
             ui.add(egui::Slider::new(&mut s.table_cell_gap, 0.0..=10.0).text("单元格间距 mm"));
@@ -90,7 +116,7 @@ pub fn params_ui(
         }
         Tab::Template => template_ui(s, ui, font_names, global_font),
         Tab::Edge => {
-            file_loaded |= file_ui(s, ui, "图像文件（png/jpg/bmp/gif/tif/webp）");
+            file_loaded |= file_ui(tab, s, ui, "图像文件（png/jpg/bmp/gif/tif/webp）");
             ui.add(egui::Slider::new(&mut s.edge.threshold, 0.0..=1.0).text("二值化阈值"));
             ui.add(egui::Slider::new(&mut s.edge.denoise, 0..=200).text("去杂点 px²"));
             ui.checkbox(&mut s.edge.thin, "先细化再描边");
@@ -100,14 +126,14 @@ pub fn params_ui(
             ui.add(egui::Slider::new(&mut s.max_size, 256..=8000).text("最长边 px"));
         }
         Tab::Thinning => {
-            file_loaded |= file_ui(s, ui, "图像文件（png/jpg/bmp/gif/tif/webp）");
+            file_loaded |= file_ui(tab, s, ui, "图像文件（png/jpg/bmp/gif/tif/webp）");
             ui.add(egui::Slider::new(&mut s.thinning.smooth, 0.0..=10.0).text("平滑次数"));
             ui.add(egui::Slider::new(&mut s.thinning.simplify, 0.0..=2.0).text("简化容差 px"));
             ui.add(egui::Slider::new(&mut s.thinning.gray_threshold, 0..=255).text("灰度阈值"));
             ui.add(egui::Slider::new(&mut s.max_size, 256..=8000).text("最长边 px"));
         }
         Tab::Squiggle => {
-            file_loaded |= file_ui(s, ui, "图像文件（png/jpg/bmp/gif/tif/webp）");
+            file_loaded |= file_ui(tab, s, ui, "图像文件（png/jpg/bmp/gif/tif/webp）");
             ui.add(egui::Slider::new(&mut s.squiggle.lines_per_mm, 0.1..=10.0).text("每毫米行数"));
             ui.add(egui::Slider::new(&mut s.squiggle.strength, 0.0..=20.0).text("弯曲强度 px"));
             ui.add(egui::Slider::new(&mut s.squiggle.detail, 0.5..=8.0).text("水平细节 px"));
@@ -117,7 +143,7 @@ pub fn params_ui(
             ui.add(egui::Slider::new(&mut s.max_size, 256..=8000).text("最长边 px"));
         }
         Tab::Lines => {
-            file_loaded |= file_ui(s, ui, "图像文件（png/jpg/bmp/gif/tif/webp）");
+            file_loaded |= file_ui(tab, s, ui, "图像文件（png/jpg/bmp/gif/tif/webp）");
             // 扫描行距 = PX_PER_MM / tool_size；tool_size 即每毫米扫描线数
             ui.add(egui::Slider::new(&mut s.lines.tool_size, 0.1..=10.0).text("每毫米行数"));
             ui.add(egui::Slider::new(&mut s.lines.gray_threshold, 0..=255).text("灰度阈值"));
@@ -139,7 +165,7 @@ pub fn params_ui(
             } else {
                 "DXF 文件（.dxf）"
             };
-            file_loaded |= file_ui(s, ui, accept);
+            file_loaded |= file_ui(tab, s, ui, accept);
             ui.add(egui::Slider::new(&mut s.simplify, 0.0..=2.0).text("简化容差 mm"));
             // 曲线拟合（curve_fit）尚未在矢量引擎中实现：隐藏开关避免误导，
             // 参数字段保留，待引擎支持后再恢复控件。
@@ -149,32 +175,38 @@ pub fn params_ui(
 }
 
 /// 文件输入控件；返回本次是否成功加载（替换）了文件数据。
-fn file_ui(s: &mut TabState, ui: &mut egui::Ui, accept: &str) -> bool {
+///
+/// 按当前内容类型校验扩展名；错误提示保存在 `file_error` 中跨帧显示。
+fn file_ui(tab: Tab, s: &mut TabState, ui: &mut egui::Ui, accept: &str) -> bool {
     let mut loaded = false;
-    ui.label(egui::RichText::new(accept).small().weak());
-    ui.horizontal(|ui| {
+    ui.add(egui::Label::new(egui::RichText::new(accept).small().weak()).wrap());
+    ui.horizontal_wrapped(|ui| {
         ui.add(
             egui::TextEdit::singleline(&mut s.file_path)
-                .desired_width(180.0)
+                .desired_width(200.0)
                 .hint_text("文件路径"),
         );
         if ui.button("加载").clicked() {
-            match s.load_file(&s.file_path.clone()) {
-                Ok(()) => loaded = true,
-                Err(e) => {
-                    ui.label(
-                        egui::RichText::new(e.to_string())
-                            .small()
-                            .color(egui::Color32::from_rgb(255, 120, 120)),
-                    );
+            let path = s.file_path.trim().to_string();
+            if path.is_empty() {
+                s.file_error = Some("请先输入文件路径".into());
+            } else {
+                if s.load_file_for(tab, &path).is_ok() {
+                    loaded = true;
                 }
             }
         }
     });
-    ui.label(egui::RichText::new("或将文件拖入窗口").small().weak());
+    ui.add(egui::Label::new(egui::RichText::new("或将文件拖入窗口").small().weak()).wrap());
     if let Some(name) = &s.file_name {
         let size = s.file_data.as_ref().map(|d| d.len()).unwrap_or(0);
-        ui.label(egui::RichText::new(format!("已加载：{name}（{size} 字节）")).small());
+        ui.add(
+            egui::Label::new(egui::RichText::new(format!("已加载：{name}（{size} 字节）")).small())
+                .wrap(),
+        );
+    }
+    if let Some(err) = &s.file_error {
+        ui.add(egui::Label::new(egui::RichText::new(err).small().color(crate::DANGER)).wrap());
     }
     loaded
 }
@@ -297,7 +329,7 @@ fn template_ui(s: &mut TabState, ui: &mut egui::Ui, font_names: &[String], globa
         );
     });
     ui.add(egui::Slider::new(&mut item.font_size, 10.0..=150.0).text("字号 %"));
-    ui.add(egui::Slider::new(&mut item.letter_spacing, -1.0..=8.0).text("字间距 mm"));
+    spacing_ui(ui, &mut item.letter_spacing);
     ui.add(egui::Slider::new(&mut item.line_height, 0.2..=4.0).text("行高"));
     align_ui(ui, &mut item.align);
     ui.horizontal(|ui| {

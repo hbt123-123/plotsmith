@@ -534,6 +534,10 @@ impl Transport for MockTransport {
         }
         Ok(())
     }
+
+    fn try_read_line(&mut self) -> Option<String> {
+        self.out.pop_front()
+    }
 }
 
 impl MockTransport {

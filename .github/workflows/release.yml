@@ -96,6 +96,8 @@ jobs:
           New-Item -ItemType Directory -Force dist/docs | Out-Null
           Copy-Item target/release/plotsmith.exe dist/
           Copy-Item target/release/plotsmith-gui.exe dist/
+          Copy-Item runtime/mesa/*.dll dist/
+          Copy-Item runtime/mesa/README.txt dist/MESA-LICENSE.txt
           Copy-Item README.md, LICENSE dist/
           Copy-Item docs/*.md dist/docs/
           Compress-Archive -Path dist/* -DestinationPath "plotsmith-windows-x64.zip"

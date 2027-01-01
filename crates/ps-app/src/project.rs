@@ -133,6 +133,59 @@ impl TabId {
     pub fn is_vector(self) -> bool {
         matches!(self, TabId::Svg | TabId::Dxf)
     }
+
+    /// 当前内容类型可接受的文件扩展名（小写、不含点）；不依赖文件的类型返回空表。
+    pub fn accepted_extensions(self) -> &'static [&'static str] {
+        match self {
+            TabId::Table => &[
+                "docx", "xlsx", "xlsm", "txt", "md", "markdown", "csv", "tsv",
+            ],
+            TabId::Svg => &["svg"],
+            TabId::Dxf => &["dxf"],
+            TabId::Squiggle | TabId::Thinning | TabId::Edge | TabId::Lines => {
+                &["png", "jpg", "jpeg", "bmp", "gif", "tif", "tiff", "webp"]
+            }
+            _ => &[],
+        }
+    }
+
+    /// 文件是否适用于当前内容类型（无扩展名限制的类型一律返回 true）。
+    pub fn accepts_file_name(self, name: &str) -> bool {
+        let accepted = self.accepted_extensions();
+        if accepted.is_empty() {
+            return true;
+        }
+        let ext = Path::new(name)
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        accepted.contains(&ext.as_str())
+    }
+
+    /// 当前内容类型的文件格式中文说明（错误提示用）。
+    pub fn accepted_formats_label(self) -> &'static str {
+        match self {
+            TabId::Table => "docx/xlsx/xlsm/txt/md/csv/tsv",
+            TabId::Svg => "svg",
+            TabId::Dxf => "dxf",
+            TabId::Squiggle | TabId::Thinning | TabId::Edge | TabId::Lines => {
+                "png/jpg/bmp/gif/tif/webp"
+            }
+            _ => "",
+        }
+    }
+
+    /// 当前内容类型在文件格式不匹配时的中文名称。
+    pub fn format_mode_label(self) -> &'static str {
+        match self {
+            TabId::Table => "表格",
+            TabId::Svg => "SVG",
+            TabId::Dxf => "DXF",
+            TabId::Squiggle | TabId::Thinning | TabId::Edge | TabId::Lines => "图像",
+            _ => "",
+        }
+    }
 }
 
 /// 排版作业：常规布局或誊写模板。
@@ -199,6 +252,9 @@ pub struct ProjectTabState {
     #[serde(skip)]
     pub file_data: Option<Vec<u8>>,
     pub file_path: String,
+    /// 最近一次加载文件的错误提示（界面内联显示；不写入项目文件）。
+    #[serde(skip)]
+    pub file_error: Option<String>,
 }
 
 impl Default for ProjectTabState {
@@ -240,6 +296,7 @@ impl Default for ProjectTabState {
             file_name: None,
             file_data: None,
             file_path: String::new(),
+            file_error: None,
         }
     }
 }
@@ -300,6 +357,15 @@ impl ProjectTabState {
                 let Some(data) = self.file_data.clone() else {
                     return Job::Missing("请先加载 DOCX / XLSX / TSV 文件");
                 };
+                if self
+                    .file_name
+                    .as_deref()
+                    .is_some_and(|n| !TabId::Table.accepts_file_name(n))
+                {
+                    return Job::Missing(
+                        "当前文件不适用于表格模式，请重新加载 docx/xlsx/tsv/csv/md 文件",
+                    );
+                }
                 Job::Layout(
                     LayoutParams::Table(TableParams {
                         page,
@@ -330,6 +396,17 @@ impl ProjectTabState {
                         "请先加载图像文件"
                     });
                 };
+                if self
+                    .file_name
+                    .as_deref()
+                    .is_some_and(|n| !tab.accepts_file_name(n))
+                {
+                    return Job::Missing(if tab.is_vector() {
+                        "当前文件不适用于该矢量类型，请重新加载 SVG/DXF 文件"
+                    } else {
+                        "当前文件不是图像文件，请重新加载 png/jpg/bmp/gif/tif/webp"
+                    });
+                }
                 let name = self.file_name.clone();
                 let input = SourceInput::Bytes { name, data };
                 if tab.is_vector() {
@@ -362,7 +439,37 @@ impl ProjectTabState {
         }
     }
 
-    /// 从路径加载文件字节。
+    /// 清空已加载文件与相关错误/路径提示。
+    pub fn clear_file(&mut self) {
+        self.file_name = None;
+        self.file_data = None;
+        self.file_path.clear();
+        self.file_error = None;
+    }
+
+    /// 检查文件名是否适用于该内容类型，不匹配时构造中文错误。
+    fn validate_file_for(tab: TabId, name: &str) -> Result<()> {
+        if tab.accepts_file_name(name) {
+            return Ok(());
+        }
+        let ext = Path::new(name)
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let ext_label = if ext.is_empty() {
+            name.to_string()
+        } else {
+            format!(".{ext}")
+        };
+        Err(Error::UnsupportedFormat(format!(
+            "{ext_label} 不能用于{}模式（支持 {}）",
+            tab.format_mode_label(),
+            tab.accepted_formats_label()
+        )))
+    }
+
+    /// 从路径加载文件字节（原始接口，不校验内容类型）。
     pub fn load_file(&mut self, path: &str) -> Result<()> {
         let p = Path::new(path);
         let data = std::fs::read(p)
@@ -370,6 +477,44 @@ impl ProjectTabState {
         self.file_name = p.file_name().and_then(|s| s.to_str()).map(str::to_string);
         self.file_data = Some(data);
         self.file_path = path.to_string();
+        self.file_error = None;
+        Ok(())
+    }
+
+    /// 按当前内容类型校验扩展名后从路径加载文件字节。
+    pub fn load_file_for(&mut self, tab: TabId, path: &str) -> Result<()> {
+        let p = Path::new(path);
+        let name = p
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(path)
+            .to_string();
+        if let Err(e) = Self::validate_file_for(tab, &name) {
+            let msg = e.to_string();
+            self.file_error = Some(msg);
+            return Err(e);
+        }
+        match self.load_file(path) {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                let msg = e.to_string();
+                self.file_error = Some(msg);
+                Err(e)
+            }
+        }
+    }
+
+    /// 按当前内容类型校验文件名后加载内存字节（拖放 / 资源回填）。
+    pub fn load_bytes_for(&mut self, tab: TabId, name: &str, data: Vec<u8>) -> Result<()> {
+        if let Err(e) = Self::validate_file_for(tab, name) {
+            let msg = e.to_string();
+            self.file_error = Some(msg);
+            return Err(e);
+        }
+        self.file_name = Some(name.to_string());
+        self.file_data = Some(data);
+        self.file_path.clear();
+        self.file_error = None;
         Ok(())
     }
 }
@@ -904,6 +1049,7 @@ mod tests {
             file_name: Some("示例 图纸.svg".to_string()),
             file_data: Some(b"<svg>asset-bytes</svg>".to_vec()),
             file_path: "C:/tmp/示例 图纸.svg".to_string(),
+            file_error: None,
         };
 
         let mut workspace = Workspace::from_defaults(&ps_storage::Defaults::builtin());
@@ -1235,6 +1381,34 @@ mod tests {
         assert_eq!(service.load_font_dir(), None);
         assert!(!data.join("font_dir.json").exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn file_tab_compatibility_and_errors() {
+        assert!(TabId::Table.accepts_file_name("报表.xlsx"));
+        assert!(TabId::Table.accepts_file_name("表格.MD"));
+        assert!(!TabId::Table.accepts_file_name("图片.png"));
+        assert!(TabId::Edge.accepts_file_name("图片.png"));
+        assert!(!TabId::Edge.accepts_file_name("表格.xlsx"));
+        assert!(TabId::Svg.accepts_file_name("图.svg"));
+        assert!(!TabId::Svg.accepts_file_name("图.dxf"));
+        let mut state = ProjectTabState::default();
+        let err = state
+            .load_bytes_for(TabId::Table, "图片.png", vec![1, 2, 3])
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains(".png 不能用于表格模式"), "{err}");
+        assert!(state.file_data.is_none());
+        assert!(state
+            .file_error
+            .as_deref()
+            .unwrap_or("")
+            .contains(".png 不能用于表格模式"));
+        state
+            .load_bytes_for(TabId::Table, "表.tsv", b"a\tb".to_vec())
+            .unwrap();
+        assert!(state.file_error.is_none());
+        assert!(state.file_name.as_deref() == Some("表.tsv"));
     }
 
     #[test]

@@ -235,6 +235,17 @@ fn place_or_record(
             if !missing.contains(&ch) {
                 missing.push(ch);
             }
+            // 缺字占位框：格中心画闭合方框，标明此处缺少字形
+            let half = (cell_w.min(cell_h) * font_pct.clamp(0.2, 1.5) * 0.25).max(0.2);
+            out.push(Stroke::new(
+                vec![
+                    Point::new(cx - half, cy - half),
+                    Point::new(cx + half, cy - half),
+                    Point::new(cx + half, cy + half),
+                    Point::new(cx - half, cy + half),
+                ],
+                true,
+            ));
         }
     }
 }
@@ -368,6 +379,18 @@ mod tests {
         assert_eq!(art.pages.len(), 1);
         assert_eq!(art.pages[0].strokes.len(), 2);
         assert_eq!(lines[0].count, 2);
+    }
+
+    #[test]
+    fn missing_glyph_draws_placeholder_box() {
+        let (art, _) = layout_grid("中Z", &params(1, 2), &font()).unwrap();
+        // 中 + Z 的占位框
+        assert_eq!(art.pages[0].strokes.len(), 2);
+        assert!(art.pages[0]
+            .strokes
+            .iter()
+            .any(|s| s.closed && s.points.len() == 4));
+        assert_eq!(art.missing_glyphs, vec!['Z']);
     }
 
     #[test]

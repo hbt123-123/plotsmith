@@ -393,13 +393,12 @@ impl CanvasState {
         } else if stride > 1 {
             badge.push_str(&format!(" · 1/{stride} 抽稀"));
         }
-        painter.text(
-            rect.left_top() + egui::vec2(8.0, 6.0),
-            Align2::LEFT_TOP,
-            badge,
-            FontId::proportional(11.0),
-            MUTED,
-        );
+        // HUD 按可用宽度自动换行，避免长提示撑宽容器/被裁切
+        let hud_width = (rect.width() - 16.0).max(40.0);
+        let job =
+            egui::text::LayoutJob::simple(badge, FontId::proportional(10.5), MUTED, hud_width);
+        let galley = painter.layout_job(job);
+        painter.galley(rect.left_top() + egui::vec2(8.0, 6.0), galley, MUTED);
         if sim_active {
             painter.text(
                 rect.right_top() + egui::vec2(-8.0, 6.0),

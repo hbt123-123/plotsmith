@@ -25,8 +25,8 @@ pub use template::{
     layout_template, layout_template_with, CopyTemplate, Indent, IndentKind, TextItem,
 };
 pub use text::{
-    is_fullwidth_punctuation, layout_text, layout_text_with, layout_text_with_policy,
-    rows_for_page, FallbackPolicy, TAIL_FORBIDDEN,
+    is_fullwidth_punctuation, layout_text, layout_text_with, layout_text_with_policy, min_safe_gap,
+    rows_for_page, FallbackPolicy, AUTO_GLYPH_GAP_RATIO, TAIL_FORBIDDEN,
 };
 
 /// 排版调度器：按 [`LayoutParams`] 变体选择对应引擎。
@@ -205,7 +205,9 @@ impl LayoutService {
             .map(|e| e.to_ascii_lowercase());
         // 表格模式只接受文档或纯文本；图片/压缩包等二进制文件若回退为
         // UTF-8 lossy + 分隔文本会排出乱码表格，必须在入口拒绝。
-        const TABLE_EXTS: &[&str] = &["docx", "xlsx", "xlsm", "txt", "md", "csv", "tsv", "tab"];
+        const TABLE_EXTS: &[&str] = &[
+            "docx", "xlsx", "xlsm", "txt", "md", "markdown", "csv", "tsv", "tab",
+        ];
         match ext.as_deref() {
             Some(e) if TABLE_EXTS.contains(&e) => {}
             Some(e) => {

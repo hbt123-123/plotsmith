@@ -55,13 +55,13 @@ impl ExtractedDoc {
     }
 }
 
-/// 按扩展名抽取 DOCX / XLSX；其它按 UTF-8 文本逐行分段。
+/// 按扩展名抽取 DOCX / XLSX；其它文本按 UTF-8 逐行分段。
 pub fn extract_bytes(name: &str, bytes: &[u8]) -> Result<ExtractedDoc> {
     let ext = name.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
     match ext.as_str() {
         "docx" => extract_docx(bytes),
         "xlsx" | "xlsm" => extract_xlsx(bytes),
-        "txt" | "md" | "" => {
+        "txt" | "md" | "markdown" | "csv" | "tsv" | "" => {
             let text = String::from_utf8_lossy(bytes);
             Ok(ExtractedDoc {
                 paragraphs: text

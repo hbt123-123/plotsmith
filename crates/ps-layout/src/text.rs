@@ -7,10 +7,10 @@
 //! | `rowHeight = (页高px - top - bottom) / lineNum` | `row_height = 内容区高 / rows`，`rows = floor(内容区高 / (10mm × line_height))`（至少 1 行） |
 //! | `scale = rowHeight / font.d * fontSize%` | `scale = row_height / font.font_size * font_size%` |
 //! | 字形变换 `c(max(0,-minX), baseline + ...)` | 笔位 `x = 内容区左 + 对齐偏移 + 行内偏移 + left_bearing` |
-//! | `advance = bbox宽 + max(0, minX) + 标点加宽` | `advance = bbox宽 + max(0, 本地minX)`，另加字间距；字间距非负时至少保留 `AUTO_GLYPH_GAP_RATIO × 字高` 的安全间隙，避免相邻字形贴边重叠 |
+//! | `advance = bbox宽 + max(0, minX) + 标点加宽` | `advance = bbox宽 + max(0, 本地minX)`，另加字间距；字间距非负时至少保留 `min_safe_gap(字高)`（约 13% 字高，默认页/95% 字号约 1.26mm）的安全间隙，避免相邻字形贴边重叠 |
 //! | 基线 `行顶 + rowHeight/4*3*baseLine`（baseLine=1） | `baseline = top + row*row_height + row_height*0.75` |
 //! | 换行：`x + advance > right` 且非「行尾禁则」标点（或前一字为禁则标点） | 同左 |
-//! | 空格/制表/缺字：`rowHeight * fontSize% * 0.3` | 同左 |
+//! | 空格/制表/缺字：`rowHeight * fontSize% * 0.3` | 同左；缺字额外画占位框标出缺失位置 |
 //! | 行对齐 `Left/Center/Right/Disperse` | `Left/Center/Right`（`Align` 枚举） |
 //!
 //! 差异：原实现以像素（`mm2px`）运算后在导出时换回 mm；本引擎直接用 mm，数值等价。
@@ -39,6 +39,14 @@ pub const SPACE_RATIO: f64 = 0.3;
 /// 这里在字间距非负时自动保留约 13% 字高的安全边距（95% 字号下约 1.2mm），
 /// 用户显式设置更大的字间距时以用户值为准。
 pub const AUTO_GLYPH_GAP_RATIO: f64 = 0.13;
+
+/// 当前排版参数下的最小安全字距（mm）：`字高 × AUTO_GLYPH_GAP_RATIO`。
+///
+/// 字高即 `row_height × font_size%`；默认页 209×296、四边距默认、
+/// 字号 95%、行高 1.0 时约 1.26mm。非负 `letter_spacing` 小于该值时按该值生效。
+pub fn min_safe_gap(row_height: f64, font_size_pct: f64) -> f64 {
+    (row_height * font_size_pct / 100.0 * AUTO_GLYPH_GAP_RATIO).max(0.0)
+}
 
 /// 回退策略：控制当前字库缺字时是否允许从后续字库取字形。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -82,6 +90,10 @@ struct Item {
     x: f64,
     /// 左伸补偿（mm）：扫描阶段已算好，排版时直接复用，避免重复 place_glyph。
     left_bearing: f64,
+    /// 缺字占位（不引用字形，只画占位框）。
+    missing: bool,
+    /// 缺字占位框可用宽度（mm）。
+    box_w: f64,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -126,12 +138,23 @@ pub fn layout_text_with_policy(
         return Err(Error::InvalidData("未提供字库".into()));
     }
     let size_pct = f64::from(params.font_size) / 100.0;
-    if size_pct <= 0.0 {
+    if !size_pct.is_finite() || size_pct <= 0.0 {
         return Err(Error::InvalidData("字号必须大于 0".into()));
+    }
+    if !params.line_height.is_finite() || params.line_height <= 0.0 {
+        return Err(Error::InvalidData(format!(
+            "行高倍率必须大于 0: {}",
+            params.line_height
+        )));
+    }
+    let spacing = f64::from(params.letter_spacing);
+    if !spacing.is_finite() || spacing < 0.0 {
+        return Err(Error::InvalidData(format!(
+            "字间距不能为负数: {spacing} mm（最小值 0）"
+        )));
     }
     let rows = rows_for_page(template, params);
     let row_height = content.height / rows as f64;
-    let spacing = f64::from(params.letter_spacing);
 
     let font_refs: Vec<FontRef<'_>> = fonts
         .iter()
@@ -152,8 +175,7 @@ pub fn layout_text_with_policy(
         .collect();
 
     let space_advance = row_height * size_pct * SPACE_RATIO;
-    let em_advance = row_height * size_pct;
-    let min_glyph_gap = em_advance * AUTO_GLYPH_GAP_RATIO;
+    let min_glyph_gap = min_safe_gap(row_height, f64::from(params.font_size));
     let content_width = content.width;
 
     let mut missing_glyphs: Vec<char> = Vec::new();
@@ -248,12 +270,7 @@ pub fn layout_text_with_policy(
         let (advance, trailing_gap) = match &found {
             Some((_, _, advance, _)) => {
                 // 非负字间距至少保留按字高推导的安全间隙，避免字形贴边重叠
-                let gap = if spacing >= 0.0 {
-                    spacing.max(min_glyph_gap)
-                } else {
-                    spacing
-                };
-                (*advance, gap)
+                (*advance, spacing.max(min_glyph_gap))
             }
             // 空格/制表/缺字沿用固定前进量 + 用户字间距（不额外加安全间隙）
             None => (space_advance, spacing),
@@ -287,6 +304,18 @@ pub fn layout_text_with_policy(
                 glyph_index: *gi,
                 x,
                 left_bearing: *lb,
+                missing: false,
+                box_w: 0.0,
+            });
+        } else if !is_space {
+            // 缺字：保留占位框，导出图/预览上能看到缺失位置
+            current.items.push(Item {
+                font_index: 0,
+                glyph_index: 0,
+                x,
+                left_bearing: 0.0,
+                missing: true,
+                box_w: space_advance,
             });
         }
         x += cell;
@@ -351,11 +380,31 @@ fn build_page(
             0.0
         };
         let baseline = template.top + line.row as f64 * row_height + row_height * BASELINE_RATIO;
+        let em = row_height * f64::from(params.font_size) / 100.0;
         for (i, item) in line.items.iter().enumerate() {
-            let fr = &fonts[item.font_index];
-            let glyph = &fr.font.glyphs[item.glyph_index];
             let pen_x =
                 template.left + offset + item.x + item.left_bearing + i as f64 * disperse_gap;
+            if item.missing {
+                // 缺字占位框：在前进量内画一个闭合细框，标明此处缺少字形
+                let slot_x = template.left + offset + item.x + i as f64 * disperse_gap;
+                let slot_w = item.box_w.max(0.1);
+                let w = (slot_w * 0.72).clamp(0.15, slot_w);
+                let h = (em * 0.78).max(0.15);
+                let left = slot_x + (slot_w - w) / 2.0;
+                let top = baseline - h;
+                strokes.push(Stroke::new(
+                    vec![
+                        Point::new(left, top),
+                        Point::new(left + w, top),
+                        Point::new(left + w, top + h),
+                        Point::new(left, top + h),
+                    ],
+                    true,
+                ));
+                continue;
+            }
+            let fr = &fonts[item.font_index];
+            let glyph = &fr.font.glyphs[item.glyph_index];
             let placed = place_glyph(glyph, Point::new(pen_x, baseline), fr.scale);
             for outline in placed.outlines {
                 if outline.points.len() >= 2 {
@@ -533,15 +582,18 @@ mod tests {
         // 6 个 A 后接 ','（缺字，按空格前进 3mm）：',' 是行尾禁则标点 → 不换行留在第一行
         let art = layout_text("AAAAAA,", &params(35.0, 110.0), &font).unwrap();
         let b = bboxes(&art);
-        assert_eq!(b.len(), 6);
+        // 6 个 A + 逗号缺字占位框
+        assert_eq!(b.len(), 7);
         assert!(b.iter().all(|r| (r.3 - 12.5).abs() < 1e-9));
+        assert_eq!(art.missing_glyphs, vec![',']);
 
-        // 7 个 A：第 7 个换到第二行，逗号跟在第二行
+        // 7 个 A：第 7 个换到第二行，逗号占位框跟在第二行
         let art2 = layout_text("AAAAAAA,", &params(35.0, 110.0), &font).unwrap();
         let b2 = bboxes(&art2);
-        assert_eq!(b2.len(), 7);
+        assert_eq!(b2.len(), 8);
         assert!((b2[5].3 - 12.5).abs() < 1e-9);
         assert!((b2[6].1 - 21.5).abs() < 1e-9, "7th min_y={}", b2[6].1);
+        assert!((b2[7].3 - 22.5).abs() < 1e-9, "comma placeholder on row2");
     }
 
     #[test]
@@ -577,11 +629,49 @@ mod tests {
         // "A ZA"：A 前进1.0+安全间隙1.3=2.3；空格与缺字 Z 各前进 0.3*10 = 3mm
         let art = layout_text("A ZA", &params(120.0, 110.0), &font).unwrap();
         let b = bboxes(&art);
-        // 空格与缺字 Z 都不落笔：只应有 2 个笔画，且缺字被记录
-        assert_eq!(b.len(), 2);
+        // A、Z 的占位框、A：空格不落笔；缺字 Z 画占位框并被记录
+        assert_eq!(b.len(), 3);
         assert!((b[0].0 - 10.0).abs() < 1e-9); // A: 10..11，然后间隙1.3+空格3+缺字3
-        assert!((b[1].0 - 18.3).abs() < 1e-9, "Z后A min_x={}", b[1].0);
+        assert!(
+            (b[1].0 - 15.72).abs() < 1e-9,
+            "Z placeholder min_x={}",
+            b[1].0
+        );
+        assert!(b[1].2 < 18.3);
+        assert!((b[2].0 - 18.3).abs() < 1e-9, "Z后A min_x={}", b[2].0);
         assert_eq!(art.missing_glyphs, vec!['Z']);
+        // 占位框为闭合矩形
+        assert!(art.pages[0]
+            .strokes
+            .iter()
+            .any(|s| s.closed && s.points.len() == 4));
+    }
+
+    #[test]
+    fn default_safe_gap_is_about_1_26mm() {
+        let page = PageTemplate::default();
+        let params = TextParams::default();
+        let content_h = page.content_size().height;
+        let rows = rows_for_page(&page, &params);
+        let row_height = content_h / rows as f64;
+        let gap = min_safe_gap(row_height, f64::from(params.font_size));
+        assert!(
+            (gap - 1.26).abs() < 0.03,
+            "默认最小安全字距应约 1.26mm，实际 {gap}"
+        );
+    }
+
+    #[test]
+    fn negative_letter_spacing_and_zero_line_height_are_rejected() {
+        let font = test_font();
+        let mut p = params(120.0, 110.0);
+        p.letter_spacing = -1.0;
+        let err = layout_text("A", &p, &font).unwrap_err().to_string();
+        assert!(err.contains("字间距不能为负数"), "{err}");
+        let mut p = params(120.0, 110.0);
+        p.line_height = 0.0;
+        let err = layout_text("A", &p, &font).unwrap_err().to_string();
+        assert!(err.contains("行高倍率"), "{err}");
     }
 
     #[test]

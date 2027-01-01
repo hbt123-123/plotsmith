@@ -13,15 +13,22 @@ use crate::{PlotSmithApp, ACCENT, DANGER, MUTED, WARN};
 
 impl PlotSmithApp {
     /// 排版页：左=内容类型，右=缩略预览，中=参数表单。
+    ///
+    /// 右栏限制在可用宽度的约 32% 内（默认约 27%，可拖拽），左栏 132~200pt 可拖拽，
+    /// 保证 1280 逻辑宽度（2560×1600@200%）下中栏仍有足够空间显示标题与页面设置。
     pub(crate) fn compose_page(&mut self, ui: &mut egui::Ui) {
+        let avail_w = ui.available_width();
+        let max_right = (avail_w * 0.32).clamp(240.0, 420.0);
+        let default_right = (avail_w * 0.27).clamp(240.0, 330.0).min(max_right);
         egui::SidePanel::right("compose_preview")
             .resizable(true)
-            .default_width(380.0)
-            .min_width(260.0)
+            .default_width(default_right)
+            .width_range(240.0..=max_right)
             .show_inside(ui, |ui| self.compose_preview_panel(ui));
         egui::SidePanel::left("compose_types")
-            .resizable(false)
-            .exact_width(180.0)
+            .resizable(true)
+            .default_width(156.0)
+            .width_range(132.0..=200.0)
             .show_inside(ui, |ui| self.compose_type_list(ui));
         self.compose_form(ui);
     }
@@ -88,9 +95,19 @@ impl PlotSmithApp {
             });
     }
 
-    /// 切换内容类型：清掉文件长度标记并重新提交预览（与旧标签页行为一致）。
+    /// 切换内容类型：清掉不适用于新类型的已加载文件与错误提示，再重新提交预览。
     fn switch_tab(&mut self, tab: Tab) {
         self.tab = tab;
+        if tab.needs_file() {
+            let stale = match self.tabs.file_name.as_deref() {
+                Some(name) => !tab.accepts_file_name(name),
+                None => self.tabs.file_data.is_some(),
+            };
+            if stale {
+                self.tabs.clear_file();
+            }
+        }
+        self.tabs.file_error = None;
         self.last_file_sig = None;
         self.page = Page::Compose;
         self.refresh_preview();
@@ -100,24 +117,46 @@ impl PlotSmithApp {
     fn compose_form(&mut self, ui: &mut egui::Ui) {
         let tab = self.tab;
         ui.add_space(6.0);
-        ui.horizontal_wrapped(|ui| {
-            ui.label(egui::RichText::new(tab.label()).strong().size(17.0));
-            ui.label(egui::RichText::new(tab.hint()).small().color(MUTED));
+        // 先放右侧按钮，再把剩余宽度全部交给标题/说明（说明过长时省略并悬浮显示全文）
+        ui.horizontal(|ui| {
+            ui.set_min_height(30.0);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.button("预览画布 →").clicked() {
-                    self.page = Page::Canvas;
+                if self.preview_pending {
+                    ui.spinner();
                 }
-                if ui
+                let preview_clicked = ui
+                    .button("预览画布 →")
+                    .on_hover_text("打开预览画布页：缩放、模拟回放与 PNG 导出")
+                    .clicked();
+                let apply_clicked = ui
                     .add_sized(
                         [104.0, 28.0],
                         egui::Button::new(egui::RichText::new("应用并预览").strong()),
                     )
-                    .clicked()
-                {
-                    self.refresh_preview();
+                    .clicked();
+                let hint = tab.hint();
+                let remain = ui.available_width().max(0.0);
+                ui.allocate_ui_with_layout(
+                    egui::vec2(remain, 28.0),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        ui.set_max_width(remain);
+                        ui.add(
+                            egui::Label::new(egui::RichText::new(tab.label()).strong().size(17.0))
+                                .truncate(),
+                        );
+                        ui.add(
+                            egui::Label::new(egui::RichText::new(hint).small().color(MUTED))
+                                .truncate(),
+                        )
+                        .on_hover_text(hint);
+                    },
+                );
+                if preview_clicked {
+                    self.page = Page::Canvas;
                 }
-                if self.preview_pending {
-                    ui.spinner();
+                if apply_clicked {
+                    self.refresh_preview();
                 }
             });
         });
@@ -213,7 +252,8 @@ impl PlotSmithApp {
     /// 页面设置卡片：纸张尺寸与四边边距。
     fn page_setup_card(&mut self, ui: &mut egui::Ui) {
         card(ui, "页面设置", |ui| {
-            ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            ui.horizontal_wrapped(|ui| {
                 ui.label("页面 mm");
                 ui.add(
                     egui::DragValue::new(&mut self.tabs.page_w)
@@ -226,7 +266,6 @@ impl PlotSmithApp {
                         .speed(1.0)
                         .range(20.0..=1000.0),
                 );
-                ui.separator();
                 for (label, w, h) in [
                     ("A4", 209.0_f32, 296.0_f32),
                     ("A5", 148.0, 210.0),
@@ -241,39 +280,46 @@ impl PlotSmithApp {
             });
             egui::Grid::new("page_margins_grid")
                 .num_columns(4)
-                .spacing([10.0, 4.0])
+                .spacing([8.0, 4.0])
                 .show(ui, |ui| {
                     ui.label("左边距");
-                    ui.add(
+                    ui.add_sized(
+                        [80.0, 20.0],
                         egui::DragValue::new(&mut self.tabs.margin_left)
                             .range(0.0..=60.0)
                             .suffix(" mm"),
                     );
                     ui.label("右边距");
-                    ui.add(
+                    ui.add_sized(
+                        [80.0, 20.0],
                         egui::DragValue::new(&mut self.tabs.margin_right)
                             .range(0.0..=60.0)
                             .suffix(" mm"),
                     );
                     ui.end_row();
                     ui.label("上边距");
-                    ui.add(
+                    ui.add_sized(
+                        [80.0, 20.0],
                         egui::DragValue::new(&mut self.tabs.margin_top)
                             .range(0.0..=60.0)
                             .suffix(" mm"),
                     );
                     ui.label("下边距");
-                    ui.add(
+                    ui.add_sized(
+                        [80.0, 20.0],
                         egui::DragValue::new(&mut self.tabs.margin_bottom)
                             .range(0.0..=60.0)
                             .suffix(" mm"),
                     );
                     ui.end_row();
                 });
-            ui.label(
-                egui::RichText::new("边距单位 mm，随项目保存；画布以虚线显示边距范围。")
-                    .small()
-                    .weak(),
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new("边距单位 mm，随项目保存；画布以虚线显示边距范围。")
+                        .small()
+                        .weak(),
+                )
+                .wrap(),
             );
         });
     }
@@ -325,34 +371,44 @@ impl PlotSmithApp {
                 );
             }
             if let Some(art) = &self.artwork {
-                ui.label(
-                    egui::RichText::new(format!("{} 笔画", art.stroke_count()))
-                        .small()
-                        .weak(),
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(format!("{} 笔画", art.stroke_count()))
+                            .small()
+                            .weak(),
+                    )
+                    .truncate(),
                 );
             }
         });
         if let Some(art) = &self.artwork {
             if !art.missing_glyphs.is_empty() {
-                ui.label(
-                    egui::RichText::new(format!(
-                        "缺字 {} 个：{}（已留空，可勾选「字库回退」或更换字库）",
-                        art.missing_glyphs.len(),
-                        art.missing_summary()
-                    ))
-                    .small()
-                    .color(DANGER),
-                );
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(format!(
+                            "缺字 {} 个：{}（占位框标出）",
+                            art.missing_glyphs.len(),
+                            art.missing_summary()
+                        ))
+                        .small()
+                        .color(DANGER),
+                    )
+                    .wrap(),
+                )
+                .on_hover_text("缺字位置已用占位框标出；可勾选「字库回退」或更换字库补全");
             }
             if !art.fallback_glyphs.is_empty() {
-                ui.label(
-                    egui::RichText::new(format!(
-                        "已从其他字库回退 {} 字：{}",
-                        art.fallback_glyphs.len(),
-                        art.fallback_summary()
-                    ))
-                    .small()
-                    .color(WARN),
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(format!(
+                            "已从其他字库回退 {} 字：{}",
+                            art.fallback_glyphs.len(),
+                            art.fallback_summary()
+                        ))
+                        .small()
+                        .color(WARN),
+                    )
+                    .wrap(),
                 );
             }
         }
