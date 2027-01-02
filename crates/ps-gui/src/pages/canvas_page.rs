@@ -14,9 +14,14 @@ impl PlotSmithApp {
     /// 预览页：工具条 + 画布 + 底部（模拟回放 / PNG 导出）。
     pub(crate) fn canvas_page(&mut self, ui: &mut egui::Ui) {
         self.canvas_toolbar(ui);
+        // 底部面板默认高度随窗口自适应：矮窗口（高 DPI 缩放/小窗）下不再挤压画布，
+        // 保证「适应页面」后页面能占到画布的合理比例，底部提示行也不会被裁切
+        let bottom_default = (ui.available_height() * 0.32).clamp(120.0, 206.0);
         egui::TopBottomPanel::bottom("canvas_bottom")
             .resizable(true)
-            .default_height(206.0)
+            .min_height(96.0)
+            .max_height(340.0)
+            .default_height(bottom_default)
             .show_inside(ui, |ui| {
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
@@ -108,7 +113,7 @@ impl PlotSmithApp {
     /// 画布主体（占满剩余空间）。
     fn canvas_body(&mut self, ui: &mut egui::Ui) {
         ui.add_space(4.0);
-        let height = (ui.available_height() - 10.0).max(160.0);
+        let height = (ui.available_height() - 6.0).max(120.0);
         let mut toggle_play = false;
         egui::Frame::canvas(ui.style())
             .fill(crate::CANVAS)

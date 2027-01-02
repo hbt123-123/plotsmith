@@ -183,21 +183,25 @@ impl PlotSmithApp {
             .get(self.selected_font)
             .map(|f| f.title.clone())
             .unwrap_or_default();
-        egui::ScrollArea::vertical()
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                card(ui, "输入与参数", |ui| {
-                    file_loaded =
-                        tabs::params_ui(tab, &mut self.tabs, ui, &font_names, &global_font);
-                });
-                if tab_uses_font(tab) {
-                    ui.add_space(8.0);
-                    self.font_card(ui);
-                }
-                ui.add_space(8.0);
-                self.page_setup_card(ui);
-                ui.add_space(8.0);
+        let mut scroll = egui::ScrollArea::vertical()
+            .id_salt("compose_form_scroll")
+            .auto_shrink([false, false]);
+        // 页面切换进入排版页时滚动复位到顶部（跨页返回不保留旧滚动位置）
+        if std::mem::take(&mut self.compose_scroll_reset) {
+            scroll = scroll.vertical_scroll_offset(0.0);
+        }
+        scroll.show(ui, |ui| {
+            card(ui, "输入与参数", |ui| {
+                file_loaded = tabs::params_ui(tab, &mut self.tabs, ui, &font_names, &global_font);
             });
+            if tab_uses_font(tab) {
+                ui.add_space(8.0);
+                self.font_card(ui);
+            }
+            ui.add_space(8.0);
+            self.page_setup_card(ui);
+            ui.add_space(8.0);
+        });
         if file_loaded {
             // 同名同内容长度也可能被替换：强制重算指纹并刷新预览
             self.refresh_asset_fp();

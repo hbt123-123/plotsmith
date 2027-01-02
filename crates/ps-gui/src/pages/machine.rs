@@ -102,7 +102,30 @@ impl PlotSmithApp {
                     ui.horizontal_wrapped(|ui| {
                         ui.label("固件");
                         for (fw, label) in firmware_choices() {
-                            ui.selectable_value(&mut self.firmware, fw, label);
+                            let selected = self.firmware == fw;
+                            let resp = ui.add(egui::SelectableLabel::new(
+                                selected,
+                                egui::RichText::new(label),
+                            ));
+                            if resp.clicked() && self.firmware != fw {
+                                // 连接中切换固件：先断开当前会话，避免标题/状态栏仍显示
+                                // 旧固件已连接、下发继续使用旧方言
+                                if self.connected {
+                                    if self.device_busy() {
+                                        self.status =
+                                            "设备任务执行中，暂不能切换固件；请稍后再试".into();
+                                    } else {
+                                        self.disconnect();
+                                        self.firmware = fw;
+                                        self.status = format!("固件已切换为 {label}，连接已断开");
+                                        self.push_log(format!(
+                                            "[设备] 仿真器固件切换为 {label}，已断开旧连接"
+                                        ));
+                                    }
+                                } else {
+                                    self.firmware = fw;
+                                }
+                            }
                         }
                     });
                     ui.label(

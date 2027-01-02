@@ -28,7 +28,7 @@ use nav::Page;
 use ps_app::{
     list_serial_ports, AppService, ConnectRequest, ConnectTarget, Defaults, DeviceCommand,
     DeviceOutcome, DeviceResult, DeviceSession, JobOutcome, JobValidation, MachineEvent,
-    PreviewWorker, ProcessJob, Project, ProjectService, SessionState, Simulation, Toolpath,
+    PreviewWorker, ProcessJob, Project, ProjectService, SessionState, Simulation, TabId, Toolpath,
     WorkerOutcome, Workspace, PROJECT_EXTENSION, PROJECT_VERSION,
 };
 use ps_core::{CoordTransform, Firmware, PenMode};
@@ -504,6 +504,10 @@ struct PlotSmithApp {
     tabs: TabState,
     /// 当前一级页面（左侧导航栏）。
     page: Page,
+    /// 上一帧的页面；用于检测页面切换（滚动复位等）。
+    last_page: Page,
+    /// 进入排版页的下一帧把中栏滚动复位到顶部（跨工作流程返回时不保留旧滚动位置）。
+    compose_scroll_reset: bool,
     selected_font: usize,
     font_fallback: bool,
     /// 当前已加载的字库目录（对话框默认目录，P5）。
@@ -711,6 +715,8 @@ impl PlotSmithApp {
             tab: Tab::Note,
             tabs: TabState::default(),
             page: Page::Compose,
+            last_page: Page::Compose,
+            compose_scroll_reset: false,
             selected_font: 0,
             font_fallback: false,
             font_dir: None,
@@ -1631,6 +1637,9 @@ impl PlotSmithApp {
         self.tabs.file_data = data;
         project.tabs.file_data = None;
         project.assets.clear();
+        // 切换内容类型只是视图选择（切回原类型即恢复原状），不算内容修改：
+        // 从 dirty 基准中剔除 tab，避免新项目点一下内容类型就显示“未命名*”
+        project.tab = TabId::default();
         LightSnapshot {
             project,
             asset: self.asset_fp.clone(),
@@ -2024,9 +2033,14 @@ impl PlotSmithApp {
             self.last_light = light.clone();
             self.last_change = now;
         }
-        let dirty = match &self.saved_light {
-            Some(base) => base != &light,
-            None => true,
+        // 启动恢复期间不判 dirty：基准还是字库加载前的状态，此时显示“未命名*”没有意义
+        let dirty = if self.recovery.is_some() || self.recovery_pending {
+            false
+        } else {
+            match &self.saved_light {
+                Some(base) => base != &light,
+                None => true,
+            }
         };
         self.dirty = dirty;
 
@@ -2137,12 +2151,24 @@ impl PlotSmithApp {
                 ui.add_space(4.0);
                 ui.label("检测到上次退出前未保存的工作（自动保存）。是否恢复？");
                 if let Some(p) = &self.recovery {
+                    // 摘要：显示内容类型 + 文本首行（多行文本取第一个非空行，超长省略）
+                    let first_line = p
+                        .tabs
+                        .text
+                        .lines()
+                        .map(str::trim)
+                        .find(|l| !l.is_empty())
+                        .unwrap_or("");
+                    let char_count = first_line.chars().count();
+                    let mut excerpt: String = first_line.chars().take(28).collect();
+                    if char_count > 28 {
+                        excerpt.push('…');
+                    }
                     ui.add(
                         egui::Label::new(
                             egui::RichText::new(format!(
-                                "当前标签页：{} · 文字：{}",
-                                p.tab.label(),
-                                p.tabs.text.chars().take(16).collect::<String>()
+                                "内容类型：{} · 首行内容：{excerpt}",
+                                p.tab.label()
                             ))
                             .small()
                             .weak(),
@@ -2175,6 +2201,12 @@ impl PlotSmithApp {
         if discard {
             self.recovery = None;
             self.project_service.clear_autosave();
+            // 丢弃后回到默认新项目：以当前状态重建保存基准，
+            // 否则启动期间字库加载引起的状态变化会一直显示“未命名*”
+            let light = self.snapshot_light();
+            self.saved_light = Some(light.clone());
+            self.last_light = light;
+            self.dirty = false;
             self.status = "已丢弃自动保存".into();
             self.push_log("[项目] 已丢弃自动保存".into());
         }
@@ -2742,6 +2774,15 @@ impl eframe::App for PlotSmithApp {
             ctx.request_repaint_after(std::time::Duration::from_millis(50));
         }
         self.handle_drops(ctx);
+
+        // 页面切换检测：回到排版页时把中栏滚动复位到顶部，
+        // 避免从机器/画布页返回后停在旧位置导致误点参数
+        if self.last_page != self.page {
+            self.last_page = self.page;
+            if self.page == Page::Compose {
+                self.compose_scroll_reset = true;
+            }
+        }
 
         // 加载新文件后自动刷新预览
         if self.tab.needs_file() {

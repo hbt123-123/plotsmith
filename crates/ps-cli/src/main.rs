@@ -39,7 +39,7 @@ fn print_help() {
   fonts <dir>                             列出字库目录中的 .gfont
   gcode <输入> -o <out.gcode>             生成 G-code
   render <输入> -o <out.png>              渲染 PNG 预览
-  sim [文件] [--firmware grbl] [--quiet]  用协议仿真器逐行应答（验证命令文本）
+  sim [文件] [--firmware grbl] [--verbose]  用协议仿真器逐行应答（验证命令文本）
   send <file.gcode> --port COM7           经串口下发（需 --features serial 构建）
   selfcheck [--runtime-dir DIR]           资源与功能自检
   update [--check]                        检查并安装新版本（更新源指向 Git 仓库 Release）
@@ -95,7 +95,9 @@ render 选项:
   --all-pages                        逐页导出全部页面（输出名追加 _p1/_p2…）
 
 sim 选项:
-  --quiet                            只打印摘要（不逐行输出 >>> / <<<）
+  --verbose                          逐行打印 >>> / <<< 应答（默认只打印摘要；
+                                     大作业在真实终端逐行输出极慢，摘要模式约 1 秒完成。
+                                     --quiet 仍被接受，与默认行为相同）
 
 说明:
   - 缺字不再静默跳过：stderr 打印缺字清单并以退出码 3 结束（加 --allow-missing 可仅告警），
@@ -122,6 +124,7 @@ fn parse_args(args: &[String]) -> Result<(HashMap<String, String>, Vec<String>),
         "allow-missing",
         "check",
         "quiet",
+        "verbose",
     ];
     const KNOWN_OPTS: &[&str] = &[
         "defaults",
@@ -184,6 +187,7 @@ fn parse_args(args: &[String]) -> Result<(HashMap<String, String>, Vec<String>),
         "all-pages",
         "allow-missing",
         "quiet",
+        "verbose",
         "help",
     ];
     let mut opts = HashMap::new();
@@ -1128,7 +1132,7 @@ fn cmd_sim(opts: &HashMap<String, String>, positional: &[String]) -> Result<(), 
         .map(|s| parse_firmware(s))
         .transpose()?
         .unwrap_or(Firmware::Grbl);
-    let quiet = opts.contains_key("quiet");
+    let verbose = opts.contains_key("verbose");
     let script = match positional.first().map(String::as_str) {
         None | Some("-") => {
             let mut buf = Vec::new();
@@ -1169,7 +1173,7 @@ fn cmd_sim(opts: &HashMap<String, String>, positional: &[String]) -> Result<(), 
             if line.is_empty() || line.starts_with(';') || line.starts_with('#') {
                 continue;
             }
-            if !quiet {
+            if verbose {
                 println!(">>> {line}");
             }
             transport
@@ -1179,7 +1183,7 @@ fn cmd_sim(opts: &HashMap<String, String>, positional: &[String]) -> Result<(), 
             commands += 1;
             // 内存仿真器写入后应答已同步排队：立即排空，无需逐行等待超时
             while let Some(resp) = transport.try_read_line() {
-                if !quiet {
+                if verbose {
                     println!("<<< {resp}");
                 }
                 responses += 1;

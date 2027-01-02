@@ -224,7 +224,8 @@ plotsmith render long.txt -o out.png --page-index 2      # 只导出第 2 页（
 plotsmith render long.txt -o out.png --all-pages         # 逐页导出 out_p1.png/out_p2.png…
 plotsmith render tpl.json -o tpl.png                     # .json 输入自动按誊写模板解析（或 --template）
 plotsmith render table.md --table -o table.png           # Markdown 管道表格按列解析
-plotsmith sim    out.gcode --firmware grbl --quiet       # 协议仿真器验证（--quiet 只输出摘要）
+plotsmith sim    out.gcode --firmware grbl               # 协议仿真器验证（默认只打印摘要）
+plotsmith sim    out.gcode --verbose                     # 逐行打印 >>> / <<< 应答
 plotsmith send   out.gcode --port /dev/ttyUSB0 --baud 115200 --firmware grbl  # 真实串口下发（ps-cli 启用 serial）
 plotsmith update [--check]                               # 检查 / 安装新版本
 plotsmith selfcheck --font-dir gcodeFonts                # 20 项功能自检
@@ -235,10 +236,10 @@ plotsmith selfcheck --font-dir gcodeFonts                # 20 项功能自检
 - 参数校验：未知参数、负边距、空文本/空模板、无字库、空字库目录、空表格、坏 JSON 等均给出中文错误并以退出码 `2` 失败；`fonts` 指向空目录同样返回非零；`--width`/`--height` 必须为 `1..=16384` 的正整数（`0`、`-100` 均报错，提示“必须为正整数”）；`--line-height`/`--font-size` 必须 > 0；`--spacing`/`--first-indent`/`--hang-indent`/`--simplify` 不能为负；`--align` 非法枚举会列出合法值报错；`--defaults` 显式指定时必须存在且可解析。
 - 字间距：实际字距 = `max(设定值, 最小安全字距约 1.26mm)`（默认页/95% 字号，字形与空格都适用），`--spacing` 0~1.26mm 等效，需要更大间距请设 >1.26mm；负值报错。
 - 缺字：stderr 输出缺字清单并以退出码 `3` 结束（加 `--allow-missing` 可仅告警继续），预览/PNG 中缺字位置绘制占位框；`--font-text` 回退时优先使用 `--font` 指定的主字库，全角标点只按相同码位回退。
-- 表格模式接受 `docx/xlsx/xlsm/txt/md/csv/tsv`；Markdown 管道表格自动去掉 `|---|---|`（也支持紧凑写法 `|-|-|`）分隔行并按列解析，单元格内转义竖线 `\|` 视为字面竖线，表格之外的正文段落不参与拆列；`txt` 默认每行一列，需要按空白分列时加 `--table-split-whitespace`；其它格式（如 png/svg）会报“.xxx 不能用于表格模式”。
+- 表格模式接受 `docx/xlsx/xlsm/txt/md/csv/tsv`；Markdown 管道表格自动去掉 `|---|---|`（也支持紧凑写法 `|-|-|`）分隔行并按列解析，单元格内转义竖线 `\|` 视为字面竖线，表格之外的正文段落不参与拆列；`txt` 默认每行一列，需要按空白分列时加 `--table-split-whitespace`（仅可与 `--table` 同用，单独使用会报错）；其它格式（如 png/svg）会报“.xxx 不能用于表格模式”。
 - `csv`/`tsv` 与含管道表格的 `md`/`markdown` 会自动按表格排版；`.json` 按誊写模板解析，且不能与 `--table/--grid/--vector/--image-mode` 同时使用。
 - 形似路径（含路径分隔符或已知扩展名）但文件不存在时直接报错，避免把拼错的路径当成文字排版；`--bg-alpha` 已移除（该参数从未影响排版结果）。
-- 仿真器 `sim`：逐行回放 G-code，`--quiet` 仅打印摘要；内存仿真无逐行节流（6 万行作业约 0.5 秒完成）；文件不存在、空文件、二进制/非 UTF-8 文本或仅注释会明确报错并以退出码 `2` 结束。
+- 仿真器 `sim`：逐行回放 G-code，默认只打印摘要（大作业在真实终端逐行输出极慢，摘要模式约 1 秒完成）；`--verbose` 逐行打印 >>> / <<< 应答，`--quiet` 仍被接受（与默认相同）；内存仿真无逐行节流（6 万行作业约 0.5 秒完成）；文件不存在、空文件、二进制/非 UTF-8 文本或仅注释会明确报错并以退出码 `2` 结束。
 - 默认图像参数：波浪图每毫米 0.5 行、实心图每毫米 0.5 行（可用 `--lines-per-mm` 调整）。
 - 模板 JSON 直接作为输入：未带 `--template` 但输入为 `.json` 文件时自动按模板解析；坏 JSON/空模板/无可用文本框报错退出码 `2`。
 
