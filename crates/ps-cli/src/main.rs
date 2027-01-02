@@ -10,7 +10,7 @@
 //! - `selfcheck [--runtime-dir DIR]`：资源与功能自检
 
 use std::collections::HashMap;
-use std::io::Read;
+use std::io::{BufWriter, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -95,9 +95,12 @@ render 选项:
   --all-pages                        逐页导出全部页面（输出名追加 _p1/_p2…）
 
 sim 选项:
-  --verbose                          逐行打印 >>> / <<< 应答（默认只打印摘要；
-                                     大作业在真实终端逐行输出极慢，摘要模式约 1 秒完成。
-                                     --quiet 仍被接受，与默认行为相同）
+  --verbose                          逐行打印 >>> / <<< 全部应答；大作业在真实终端受滚动渲染
+                                     限制可能极慢（60k 行约数分钟），建议只在小样本上用
+  --quiet                            兼容选项，与默认行为相同
+  默认行为                           标准输出第一行为摘要，另外只打印「非 ok 应答」
+                                     （error / 状态行 / 任何非 ok 内容都会显示），
+                                     ok 应答只计数、在摘要里注明省略条数
 
 说明:
   - 缺字不再静默跳过：stderr 打印缺字清单并以退出码 3 结束（加 --allow-missing 可仅告警），
@@ -575,6 +578,12 @@ fn build_job(
                 "{label} 是誊写模板 JSON，不能与 --{mode} 同时使用（模板已决定排版方式）"
             ));
         }
+        // 模板分支在表格模式判断之前返回，这里必须单独拦一次，否则该标志会被静默忽略
+        if opts.contains_key("table-split-whitespace") {
+            return Err(format!(
+                "{label} 是誊写模板 JSON，不能与 --table-split-whitespace 同时使用（该选项仅用于表格模式）"
+            ));
+        }
         let Some(path) = input_path else {
             return Err(format!("{label} 不是可读取的模板文件"));
         };
@@ -644,13 +653,21 @@ fn build_job(
     ) || (matches!(ext.as_str(), "md" | "markdown")
         && input_path.is_some_and(markdown_has_table));
 
-    // --table-split-whitespace 仅在表格模式生效：脱离 --table / 表格输入时
-    // 显式报错，而不是被静默忽略后按纯文字排版（exit 0）
-    if opts.contains_key("table-split-whitespace") && !(opts.contains_key("table") || table_input) {
-        return Err(
-            "--table-split-whitespace 仅用于表格模式：请配合 --table 使用，或输入 docx/xlsx/xlsm/csv/tsv/md 表格文件"
-                .into(),
-        );
+    // 除 --table 之外的显式排版模式：一旦指定就不再按输入类型推断表格
+    let explicit_layout = ["grid", "vector", "image-mode"]
+        .into_iter()
+        .find(|key| opts.contains_key(*key));
+    // 「实际会进入表格分支」的条件，必须与下方分派顺序保持一致
+    let table_mode = opts.contains_key("table") || (table_input && explicit_layout.is_none());
+
+    // --table-split-whitespace 仅在表格模式生效：脱离表格模式时显式报错，
+    // 而不是被静默忽略后按纯文字/格子排版（exit 0）
+    if opts.contains_key("table-split-whitespace") && !table_mode {
+        let detail = match explicit_layout {
+            Some(mode) => format!("当前指定了 --{mode}，不会进入表格排版"),
+            None => "请配合 --table 使用，或输入 docx/xlsx/xlsm/csv/tsv/md 表格文件".to_string(),
+        };
+        return Err(format!("--table-split-whitespace 仅用于表格模式：{detail}"));
     }
 
     // 显式模式标志优先
@@ -669,7 +686,7 @@ fn build_job(
             font_size: positive("font-size", numf("font-size", 100.0)?)?,
         })));
     }
-    if opts.contains_key("table") || table_input {
+    if table_mode {
         return Ok(CliJob::Layout(LayoutParams::Table(TableParams {
             page: template,
             cell_gap: nonneg("cell-gap", numf("cell-gap", 0.0)?)?,
@@ -1136,6 +1153,12 @@ fn decode_sim_script(bytes: &[u8], label: &str) -> Result<String, String> {
     Ok(text)
 }
 
+/// 应答是否属于「正常确认」。默认摘要模式只省略这类应答，
+/// 其余（error、状态行、告警等）一律打印，避免未来仿真器补上错误应答后被静默吞掉。
+fn is_ok_response(resp: &str) -> bool {
+    matches!(resp.trim(), "ok" | "OK")
+}
+
 fn cmd_sim(opts: &HashMap<String, String>, positional: &[String]) -> Result<(), String> {
     let firmware = opts
         .get("firmware")
@@ -1178,13 +1201,27 @@ fn cmd_sim(opts: &HashMap<String, String>, positional: &[String]) -> Result<(), 
         };
         let mut commands = 0usize;
         let mut responses = 0usize;
+        // 默认（摘要）模式下被省略的 ok 应答条数：error / 状态行等一律照常打印
+        let mut suppressed = 0usize;
+        let write_err = |e: std::io::Error| format!("写入标准输出失败: {e}");
+        let stderr_is_tty = std::io::stderr().is_terminal();
+        let stdout_is_tty = std::io::stdout().is_terminal();
+        // 逐行模式在真实终端受滚动渲染限制（与程序无关），大作业先给一次明确提示
+        if verbose && stdout_is_tty && command_total > 2000 {
+            eprintln!(
+                "plotsmith: 提示：{command_total} 条命令逐行输出在终端可能非常慢（瓶颈在终端渲染），\
+                 建议改用默认摘要模式，或把输出重定向到文件"
+            );
+        }
+        let stdout = std::io::stdout();
+        let mut out = BufWriter::with_capacity(64 * 1024, stdout.lock());
         for raw in script.lines() {
             let line = raw.trim();
             if line.is_empty() || line.starts_with(';') || line.starts_with('#') {
                 continue;
             }
             if verbose {
-                println!(">>> {line}");
+                writeln!(out, ">>> {line}").map_err(write_err)?;
             }
             transport
                 .write_line(line)
@@ -1193,13 +1230,30 @@ fn cmd_sim(opts: &HashMap<String, String>, positional: &[String]) -> Result<(), 
             commands += 1;
             // 内存仿真器写入后应答已同步排队：立即排空，无需逐行等待超时
             while let Some(resp) = transport.try_read_line() {
-                if verbose {
-                    println!("<<< {resp}");
+                if verbose || !is_ok_response(&resp) {
+                    writeln!(out, "<<< {resp}").map_err(write_err)?;
+                } else {
+                    suppressed += 1;
                 }
                 responses += 1;
             }
+            // 逐行模式：每 200 行批量落盘，避免每行一次系统调用；真实终端额外每 1 万条报进度
+            if verbose && commands % 200 == 0 {
+                out.flush().map_err(write_err)?;
+                if stderr_is_tty && commands % 10_000 == 0 {
+                    eprintln!("plotsmith: 仿真进度 {commands}/{command_total}");
+                }
+            }
         }
-        println!("仿真完成：{firmware:?} 应答 {responses} 行 / 命令 {commands} 条");
+        out.flush().map_err(write_err)?;
+        drop(out);
+        if verbose || suppressed == 0 {
+            println!("仿真完成：{firmware:?} 应答 {responses} 行 / 命令 {commands} 条");
+        } else {
+            println!(
+                "仿真完成：{firmware:?} 应答 {responses} 行 / 命令 {commands} 条（省略 {suppressed} 条 ok 应答，加 --verbose 查看全部）"
+            );
+        }
         if responses == 0 {
             eprintln!(
                 "plotsmith: 警告：{commands} 条命令没有任何应答行，传输可能不支持同步读取（try_read_line）"
@@ -1960,5 +2014,49 @@ mod tests {
         let arg = md.to_string_lossy().to_string();
         let job = build_job(&opts, &[arg], PageTemplate::default()).unwrap();
         assert!(matches!(job, CliJob::Layout(LayoutParams::Table(_))));
+    }
+
+    #[test]
+    fn split_flag_is_rejected_when_explicit_mode_overrides_table_input() {
+        let path = temp_file("override.csv", "Name,Score\nAlice,95\n");
+        let arg = path.to_string_lossy().to_string();
+        for mode in ["grid", "vector", "image-mode"] {
+            let mut opts = HashMap::new();
+            opts.insert(mode.to_string(), "true".to_string());
+            opts.insert("table-split-whitespace".to_string(), "true".to_string());
+            let err = build_job(&opts, std::slice::from_ref(&arg), PageTemplate::default())
+                .expect_err("应报错");
+            assert!(err.contains("仅用于表格模式"), "{mode}: {err}");
+            assert!(err.contains(&format!("--{mode}")), "{mode}: {err}");
+        }
+        // 不带显式模式时，csv 自动表格允许该标志
+        let mut ok = HashMap::new();
+        ok.insert("table-split-whitespace".to_string(), "true".to_string());
+        match build_job(&ok, std::slice::from_ref(&arg), PageTemplate::default()).unwrap() {
+            CliJob::Layout(LayoutParams::Table(p)) => assert!(p.split_whitespace),
+            _ => panic!("csv 应自动进入表格模式"),
+        }
+    }
+
+    #[test]
+    fn json_template_rejects_split_whitespace_flag() {
+        let path = temp_file("flag.json", "{\"items\":[]}");
+        let arg = path.to_string_lossy().to_string();
+        let mut opts = HashMap::new();
+        opts.insert("table-split-whitespace".to_string(), "true".to_string());
+        let err = build_job(&opts, &[arg], PageTemplate::default()).expect_err("应报错");
+        assert!(
+            err.contains("不能与 --table-split-whitespace 同时使用"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn ok_response_classification() {
+        assert!(is_ok_response("ok"));
+        assert!(is_ok_response(" OK \r"));
+        assert!(!is_ok_response("error:9"));
+        assert!(!is_ok_response("<Idle|MPos:0.000,0.000,0.000>"));
+        assert!(!is_ok_response(""));
     }
 }

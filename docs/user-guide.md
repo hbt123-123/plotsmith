@@ -224,7 +224,7 @@ plotsmith render long.txt -o out.png --page-index 2      # 只导出第 2 页（
 plotsmith render long.txt -o out.png --all-pages         # 逐页导出 out_p1.png/out_p2.png…
 plotsmith render tpl.json -o tpl.png                     # .json 输入自动按誊写模板解析（或 --template）
 plotsmith render table.md --table -o table.png           # Markdown 管道表格按列解析
-plotsmith sim    out.gcode --firmware grbl               # 协议仿真器验证（默认只打印摘要）
+plotsmith sim    out.gcode --firmware grbl               # 协议仿真器验证（默认摘要 + 非 ok 应答）
 plotsmith sim    out.gcode --verbose                     # 逐行打印 >>> / <<< 应答
 plotsmith send   out.gcode --port /dev/ttyUSB0 --baud 115200 --firmware grbl  # 真实串口下发（ps-cli 启用 serial）
 plotsmith update [--check]                               # 检查 / 安装新版本
@@ -239,7 +239,7 @@ plotsmith selfcheck --font-dir gcodeFonts                # 20 项功能自检
 - 表格模式接受 `docx/xlsx/xlsm/txt/md/csv/tsv`；Markdown 管道表格自动去掉 `|---|---|`（也支持紧凑写法 `|-|-|`）分隔行并按列解析，单元格内转义竖线 `\|` 视为字面竖线，表格之外的正文段落不参与拆列；`txt` 默认每行一列，需要按空白分列时加 `--table-split-whitespace`（仅可与 `--table` 同用，单独使用会报错）；其它格式（如 png/svg）会报“.xxx 不能用于表格模式”。
 - `csv`/`tsv` 与含管道表格的 `md`/`markdown` 会自动按表格排版；`.json` 按誊写模板解析，且不能与 `--table/--grid/--vector/--image-mode` 同时使用。
 - 形似路径（含路径分隔符或已知扩展名）但文件不存在时直接报错，避免把拼错的路径当成文字排版；`--bg-alpha` 已移除（该参数从未影响排版结果）。
-- 仿真器 `sim`：逐行回放 G-code，默认只打印摘要（大作业在真实终端逐行输出极慢，摘要模式约 1 秒完成）；`--verbose` 逐行打印 >>> / <<< 应答，`--quiet` 仍被接受（与默认相同）；内存仿真无逐行节流（6 万行作业约 0.5 秒完成）；文件不存在、空文件、二进制/非 UTF-8 文本或仅注释会明确报错并以退出码 `2` 结束。
+- 仿真器 `sim`：逐行回放 G-code，默认打印摘要 + **非 ok 应答**（error / 状态行等一律可见，ok 只计数并在摘要里注明省略条数），大作业约 0.2 秒完成；`--verbose` 逐行打印全部 >>> / <<< 应答并每 200 行批量刷出、在真实终端每 1 万条报一次进度（受终端滚动渲染限制，6 万行仍可能需要数分钟，建议只在小样本上用）；`--quiet` 仍被接受（与默认相同）；文件不存在、空文件、二进制/非 UTF-8 文本或仅注释会明确报错并以退出码 `2` 结束。
 - 默认图像参数：波浪图每毫米 0.5 行、实心图每毫米 0.5 行（可用 `--lines-per-mm` 调整）。
 - 模板 JSON 直接作为输入：未带 `--template` 但输入为 `.json` 文件时自动按模板解析；坏 JSON/空模板/无可用文本框报错退出码 `2`。
 

@@ -65,7 +65,7 @@ plotsmith render table.md --table -o table.png                # Markdown 管道�
 plotsmith render box.svg -o svg.png                           # 按扩展名自动分派
 plotsmith render photo.png --image-mode lines -o lines.png
 plotsmith gcode report.xlsx --table -o table.gcode
-plotsmith sim    out.gcode --firmware grbl               # 协议仿真器验证（默认打印摘要，--verbose 逐行）
+plotsmith sim    out.gcode --firmware grbl               # 协议仿真器验证（默认摘要 + 非 ok 应答，--verbose 逐行）
 plotsmith selfcheck --font-dir gcodeFonts                     # 资源与功能自检
 plotsmith send   out.gcode --port COM7 --baud 115200          # 串口下发（--features serial）
 plotsmith update [--check]                                    # 检查并安装新版本
