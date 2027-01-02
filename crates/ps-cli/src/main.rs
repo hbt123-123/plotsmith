@@ -483,6 +483,7 @@ fn build_app(opts: &HashMap<String, String>) -> Result<(AppService, PageTemplate
 }
 
 /// CLI 作业：常规排版参数，或誊写模板。
+#[derive(Debug)]
 enum CliJob {
     Layout(LayoutParams),
     Template(CopyTemplate),
@@ -642,6 +643,15 @@ fn build_job(
         "docx" | "xlsx" | "xlsm" | "csv" | "tsv" | "tab"
     ) || (matches!(ext.as_str(), "md" | "markdown")
         && input_path.is_some_and(markdown_has_table));
+
+    // --table-split-whitespace 仅在表格模式生效：脱离 --table / 表格输入时
+    // 显式报错，而不是被静默忽略后按纯文字排版（exit 0）
+    if opts.contains_key("table-split-whitespace") && !(opts.contains_key("table") || table_input) {
+        return Err(
+            "--table-split-whitespace 仅用于表格模式：请配合 --table 使用，或输入 docx/xlsx/xlsm/csv/tsv/md 表格文件"
+                .into(),
+        );
+    }
 
     // 显式模式标志优先
     if opts.contains_key("grid") {
@@ -1822,9 +1832,9 @@ mod tests {
     fn missing_file_path_is_an_error_not_literal_text() {
         let opts = HashMap::new();
         let arg = "definitely-missing-tpl.json".to_string();
-        let err = build_job(&opts, std::slice::from_ref(&arg), PageTemplate::default())
-            .err()
-            .expect("应报错");
+        let Err(err) = build_job(&opts, std::slice::from_ref(&arg), PageTemplate::default()) else {
+            panic!("应报错");
+        };
         assert!(err.contains("输入文件不存在"), "{err}");
         // 纯文字仍按字面排版（不因「看起来像文件」而误伤）
         let opts = HashMap::new();
@@ -1838,9 +1848,9 @@ mod tests {
         let mut opts = HashMap::new();
         opts.insert("table".to_string(), "true".to_string());
         let arg = path.to_string_lossy().to_string();
-        let err = build_job(&opts, &[arg], PageTemplate::default())
-            .err()
-            .expect("应报错");
+        let Err(err) = build_job(&opts, &[arg], PageTemplate::default()) else {
+            panic!("应报错");
+        };
         assert!(err.contains("不能与 --table 同时使用"), "{err}");
     }
 
@@ -1851,25 +1861,28 @@ mod tests {
         opts.insert("grid".to_string(), "true".to_string());
         opts.insert("align".to_string(), "bogus".to_string());
         let text = "A".to_string();
-        let err = build_job(&opts, std::slice::from_ref(&text), PageTemplate::default())
-            .err()
-            .expect("应报错");
+        let Err(err) = build_job(&opts, std::slice::from_ref(&text), PageTemplate::default())
+        else {
+            panic!("应报错");
+        };
         assert!(err.contains("未知对齐"), "{err}");
 
         let mut opts = HashMap::new();
         opts.insert("grid".to_string(), "true".to_string());
         opts.insert("line-height".to_string(), "-1".to_string());
-        let err = build_job(&opts, std::slice::from_ref(&text), PageTemplate::default())
-            .err()
-            .expect("应报错");
+        let Err(err) = build_job(&opts, std::slice::from_ref(&text), PageTemplate::default())
+        else {
+            panic!("应报错");
+        };
         assert!(err.contains("必须大于 0"), "{err}");
 
         let mut opts = HashMap::new();
         opts.insert("grid".to_string(), "true".to_string());
         opts.insert("spacing".to_string(), "-0.5".to_string());
-        let err = build_job(&opts, std::slice::from_ref(&text), PageTemplate::default())
-            .err()
-            .expect("应报错");
+        let Err(err) = build_job(&opts, std::slice::from_ref(&text), PageTemplate::default())
+        else {
+            panic!("应报错");
+        };
         assert!(err.contains("不能为负数"), "{err}");
     }
 
@@ -1882,6 +1895,14 @@ mod tests {
 
     #[test]
     fn table_split_whitespace_is_opt_in_flag() {
+        // 不带 --table 时必须显式报错，不能静默忽略后按纯文字排版
+        let mut bare = HashMap::new();
+        bare.insert("table-split-whitespace".to_string(), "true".to_string());
+        let err = build_job(&bare, &["hello".to_string()], PageTemplate::default()).unwrap_err();
+        assert!(
+            err.contains("--table-split-whitespace 仅用于表格模式"),
+            "{err}"
+        );
         let path = temp_file("split.txt", "姓名 分数\n张三 95\n");
         let mut opts = HashMap::new();
         opts.insert("table".to_string(), "true".to_string());
