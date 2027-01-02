@@ -8,30 +8,51 @@ use eframe::egui;
 use crate::canvas;
 use crate::nav::Page;
 use crate::pages::card;
-use crate::{format_clock, format_duration, PlotSmithApp, ACCENT, MUTED, OK};
+use crate::{format_clock, format_duration, PlotSmithApp, ACCENT, MUTED};
 
 impl PlotSmithApp {
     /// 预览页：工具条 + 画布 + 底部（模拟回放 / PNG 导出）。
     pub(crate) fn canvas_page(&mut self, ui: &mut egui::Ui) {
         self.canvas_toolbar(ui);
-        // 底部面板默认高度随窗口自适应：矮窗口（高 DPI 缩放/小窗）下不再挤压画布，
-        // 保证「适应页面」后页面能占到画布的合理比例，底部提示行也不会被裁切
-        let bottom_default = (ui.available_height() * 0.32).clamp(120.0, 206.0);
+        // 底部面板高度预算：默认约 30%、上限 55%，保证画布始终占主导（不被底部挤压）；
+        // 快捷键提示行固定在面板底部，不放进滚动区，短窗口也不会被下沿裁掉一半。
+        let avail = ui.available_height();
+        let bottom_default = (avail * 0.30).clamp(132.0, 200.0);
+        let bottom_max = (avail * 0.55).max(bottom_default + 24.0);
+        let hint = self.simulation.is_some().then_some(
+            "画布：滚轮以光标为中心缩放 · 中键或空格+拖拽平移 · 点击选中笔画 · Enter 播放/暂停回放",
+        );
         egui::TopBottomPanel::bottom("canvas_bottom")
             .resizable(true)
-            .min_height(96.0)
-            .max_height(340.0)
+            .min_height(110.0)
+            .max_height(bottom_max)
             .default_height(bottom_default)
             .show_inside(ui, |ui| {
-                egui::ScrollArea::vertical()
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        ui.add_space(4.0);
-                        self.sim_card(ui);
-                        ui.add_space(6.0);
-                        self.png_export_card(ui);
-                        ui.add_space(4.0);
-                    });
+                let hint_h = if hint.is_some() { 20.0 } else { 0.0 };
+                let list_h = (ui.available_height() - hint_h).max(60.0);
+                ui.allocate_ui_with_layout(
+                    egui::vec2(ui.available_width(), list_h),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| {
+                        egui::ScrollArea::vertical()
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                ui.add_space(4.0);
+                                self.sim_card(ui);
+                                ui.add_space(6.0);
+                                self.png_export_card(ui);
+                                ui.add_space(4.0);
+                            });
+                    },
+                );
+                if let Some(hint) = hint {
+                    // 单行 + 省略号：不换行、不溢出；完整说明放在悬浮提示里
+                    let text = egui::RichText::new(format!("ℹ {hint}"))
+                        .small()
+                        .color(ACCENT);
+                    ui.add(egui::Label::new(text).truncate())
+                        .on_hover_text(hint);
+                }
             });
         self.canvas_body(ui);
     }
@@ -283,18 +304,5 @@ impl PlotSmithApp {
                     .color(MUTED),
             );
         });
-        if self.simulation.is_some() {
-            ui.add_space(2.0);
-            ui.horizontal(|ui| {
-                ui.label(egui::RichText::new("●").color(OK).small());
-                ui.label(
-                    egui::RichText::new(
-                        "画布支持滚轮缩放、中键或空格+拖拽平移、点击选中笔画、Enter 播放/暂停回放",
-                    )
-                    .small()
-                    .color(ACCENT),
-                );
-            });
-        }
     }
 }

@@ -73,6 +73,10 @@ pub struct CanvasState {
     pub fit_pending: bool,
     /// 下一帧切到 1:1 实际尺寸。
     pub one_to_one_pending: bool,
+    /// 处于「适应页面」模式：视口尺寸变化（窗口缩放 / DPI 变化）时自动重算并回中。
+    fit_mode: bool,
+    /// 上一帧视口像素尺寸，用于检测 resize / DPI 缩放。
+    last_viewport: Option<Vec2>,
     pub selected_stroke: Option<usize>,
     pub hover_stroke: Option<usize>,
     pub show_travel: bool,
@@ -87,6 +91,18 @@ pub struct CanvasState {
     bbox_cache: Option<(u64, usize, Vec<Rect>)>,
 }
 
+/// 「适应页面」比例：屏幕像素 / 毫米。
+///
+/// 取宽高两个方向的较小值，保证整页可见；`pad` 为四周留白（像素）。
+/// 抽成纯函数便于单测：`viewport` 是画布视口像素尺寸，`page_mm` 是页面毫米尺寸。
+pub(crate) fn fit_px_per_mm(viewport: Vec2, page_mm: Vec2, pad: f32) -> f32 {
+    let usable_w = (viewport.x - 2.0 * pad).max(1.0);
+    let usable_h = (viewport.y - 2.0 * pad).max(1.0);
+    let sx = usable_w / page_mm.x.max(0.5);
+    let sy = usable_h / page_mm.y.max(0.5);
+    sx.min(sy)
+}
+
 impl Default for CanvasState {
     fn default() -> Self {
         Self {
@@ -94,6 +110,8 @@ impl Default for CanvasState {
             pan: Vec2::ZERO,
             fit_pending: true,
             one_to_one_pending: false,
+            fit_mode: true,
+            last_viewport: None,
             selected_stroke: None,
             hover_stroke: None,
             show_travel: false,
@@ -163,13 +181,23 @@ impl CanvasState {
 
         // ---- 视图变换：适应页面基准比例 × zoom ----
         let pad = 24.0_f32;
-        let fit_scale = ((rect.width() - 2.0 * pad).max(20.0) / w.max(0.01))
-            .min((rect.height() - 2.0 * pad).max(20.0) / h.max(0.01));
+        let fit_scale = fit_px_per_mm(rect.size(), egui::vec2(w, h), pad);
+        // 视口尺寸变化（窗口缩放 / DPI 缩放）：仍处于「适应页面」模式时重新按新视口铺满，
+        // 避免沿用进入页面瞬间的旧视口，导致页面只占画布一小块（如 16%）
+        if self.last_viewport != Some(rect.size()) {
+            self.last_viewport = Some(rect.size());
+            if self.fit_mode {
+                self.zoom = 1.0;
+                self.pan = Vec2::ZERO;
+            }
+        }
         if self.fit_pending || self.one_to_one_pending {
             if self.one_to_one_pending && !self.fit_pending {
                 self.zoom = (ONE_TO_ONE_PX_PER_MM / fit_scale).clamp(ZOOM_MIN, ZOOM_MAX);
+                self.fit_mode = false;
             } else {
                 self.zoom = 1.0;
+                self.fit_mode = true;
             }
             self.pan = Vec2::ZERO;
             self.fit_pending = false;
@@ -195,6 +223,7 @@ impl CanvasState {
                 let old_ppm = ppm;
                 let new_zoom = (self.zoom * (scroll * 0.0018).exp()).clamp(ZOOM_MIN, ZOOM_MAX);
                 self.zoom = new_zoom;
+                self.fit_mode = false;
                 ppm = fit_scale * new_zoom;
                 if let Some(cursor) = cursor {
                     // 保持光标下的页面点位置不变：先求旧偏移（页面中心为原点的毫米偏移）
@@ -219,6 +248,7 @@ impl CanvasState {
             || (space_down && response.dragged_by(egui::PointerButton::Primary));
         if pan_drag {
             self.pan += response.drag_delta();
+            self.fit_mode = false;
             map.pan = self.pan;
         }
         // Enter 轻按（焦点不在输入框内）→ 切换模拟播放，避免与空格+拖拽平移冲突
@@ -926,5 +956,86 @@ mod tests {
         // 单点笔画按点距离拾取
         let dot = ps_core::Stroke::new(vec![Point::new(3.0, 4.0)], false);
         assert!((distance_to_stroke(Point::new(3.0, 0.0), &dot, false) - 4.0).abs() < 1e-9);
+    }
+
+    /// A4 页面毫米尺寸（与「页面设置」A4 预设一致）
+    const A4: Vec2 = Vec2::new(210.0, 297.0);
+    /// 32 开页面毫米尺寸
+    const K32: Vec2 = Vec2::new(130.0, 184.0);
+
+    fn close(a: f32, b: f32) -> bool {
+        (a - b).abs() < 0.01
+    }
+
+    /// 常规视口下按受限方向铺满：页面高度应接近可视高度，而不是只占一小块
+    #[test]
+    fn fit_fills_limiting_dimension_for_a4() {
+        let viewport = Vec2::new(1000.0, 460.0);
+        let pad = 24.0;
+        let scale = fit_px_per_mm(viewport, A4, pad);
+        let page_h = A4.y * scale;
+        let page_w = A4.x * scale;
+        assert!(
+            close(page_h, viewport.y - 2.0 * pad),
+            "页面高度应铺满可视高度：{page_h}"
+        );
+        assert!(page_w <= viewport.x - 2.0 * pad, "页面宽度不应超出视口");
+        assert!(
+            page_h / viewport.y > 0.85,
+            "页面应占画布高度的大部分，实际 {:.2}",
+            page_h / viewport.y
+        );
+    }
+
+    /// 比例必须由页面尺寸决定（A4 与 32 开不能得到同一个百分比）
+    #[test]
+    fn fit_uses_page_size_not_constant() {
+        let viewport = Vec2::new(1000.0, 460.0);
+        let a4 = fit_px_per_mm(viewport, A4, 24.0);
+        let k32 = fit_px_per_mm(viewport, K32, 24.0);
+        assert!(k32 > a4, "小页面应得到更大的 px/mm：{k32} vs {a4}");
+        assert!(close(K32.y * k32, 460.0 - 48.0));
+    }
+
+    /// 宽而矮之外的反例：窄高视口由宽度决定
+    #[test]
+    fn fit_is_limited_by_width_for_narrow_viewport() {
+        let viewport = Vec2::new(300.0, 2000.0);
+        let scale = fit_px_per_mm(viewport, A4, 24.0);
+        assert!(
+            close(A4.x * scale, 300.0 - 48.0),
+            "应由宽度限制：{}",
+            A4.x * scale
+        );
+    }
+
+    /// 超大页面得到很小的比例，但仍为正且有限（不是 0 导致页面“消失”）
+    #[test]
+    fn fit_large_page_stays_positive() {
+        let scale = fit_px_per_mm(Vec2::new(1000.0, 460.0), Vec2::new(2000.0, 3000.0), 24.0);
+        assert!(scale.is_finite() && scale > 0.0, "比例异常：{scale}");
+        assert!(close(3000.0 * scale, 460.0 - 48.0));
+    }
+
+    /// 退化输入（0/负页面尺寸、极小视口）不 panic、不产生 0 或 NaN
+    #[test]
+    fn fit_degenerate_inputs_are_safe() {
+        for viewport in [Vec2::ZERO, Vec2::new(10.0, 10.0), Vec2::new(40.0, 40.0)] {
+            for page in [Vec2::ZERO, Vec2::new(0.1, 0.1), Vec2::new(-5.0, -5.0)] {
+                let s = fit_px_per_mm(viewport, page, 24.0);
+                assert!(
+                    s.is_finite() && s > 0.0,
+                    "viewport={viewport:?} page={page:?} -> {s}"
+                );
+            }
+        }
+    }
+
+    /// 视口与页面同比例放大（如 200% DPI）时比例不变，说明计算与像素密度无关
+    #[test]
+    fn fit_is_invariant_under_uniform_scaling() {
+        let a = fit_px_per_mm(Vec2::new(1000.0, 460.0), A4, 24.0);
+        let b = fit_px_per_mm(Vec2::new(2000.0, 920.0), A4 * 2.0, 48.0);
+        assert!(close(a, b), "{a} vs {b}");
     }
 }

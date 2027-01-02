@@ -2776,11 +2776,17 @@ impl eframe::App for PlotSmithApp {
         self.handle_drops(ctx);
 
         // 页面切换检测：回到排版页时把中栏滚动复位到顶部，
-        // 避免从机器/画布页返回后停在旧位置导致误点参数
+        // 避免从机器/画布页返回后停在旧位置导致误点参数；
+        // 进入预览页时无条件重新「适应页面」，不沿用上次的缩放/平移
         if self.last_page != self.page {
             self.last_page = self.page;
-            if self.page == Page::Compose {
-                self.compose_scroll_reset = true;
+            match self.page {
+                Page::Compose => self.compose_scroll_reset = true,
+                Page::Canvas => {
+                    self.canvas.request_fit();
+                    self.mini_canvas.request_fit();
+                }
+                _ => {}
             }
         }
 
